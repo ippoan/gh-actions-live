@@ -9,7 +9,7 @@
 import { createBridge } from './bridge-client.js';
 import { applySeedConfig, configPatch } from './seed-config.js';
 import { createAliveWatchdog } from './alive-watchdog.js';
-import { GH, parseRow, actionsPath, decodeChannel, runsFromEmbedded } from './run-row.js';
+import { GH, parseRow, actionsPath, decodeChannel, runsFromEmbedded, missedRunning, ACTIVE } from './run-row.js';
 import { runTime, sortReposByRecent } from './repo-order.js';
 import { replaceRepoChannels, mergeRepoChannels, dropReposNotIn, allTokens, repoForTopic } from './channel-store.js';
 import { loginVerdict, createLoginTracker } from './login-state.js';
@@ -113,6 +113,16 @@ async function loadRepo(repo, docs) {
   for (const r of runs) {
     const ev = apply(repo, r);
     if (ev && !first) changed.push(ev);
+  }
+  // ページから押し出された「実行中」は 1 run ずつ取り直して結果を確かめる。取り直せなければ捨てる
+  for (const key of missedRunning(state.runs, repo, runs)) {
+    const { checkSuiteId, seenAt } = state.runs.get(key);
+    try {
+      const evs = await refreshRun(repo, checkSuiteId);
+      if (!first) changed.push(...evs);
+    } catch (e) { log(`${repo}: 取りこぼした run を取り直せない (${checkSuiteId})`, String(e)); }
+    // seenAt が変わっていない = 行を読めなかった。結果が分からないので捨てる (本当に走っていれば次の push で戻る)
+    if (state.runs.get(key)?.seenAt === seenAt) state.runs.delete(key);
   }
   state.bootstrapped.add(repo);
   state.lastLoadAt = new Date().toISOString();
@@ -219,7 +229,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 const cls = s =>
   /success/i.test(s)                                          ? 's-ok'  :
-  /running|queued|progress|waiting|pending|request/i.test(s)  ? 's-run' :
+  ACTIVE.test(s)                                              ? 's-run' :
   /fail|cancel|timed|error|action required/i.test(s)          ? 's-bad' : 's-idle';
 // 並び: 実行中だけ上に寄せ、あとは新しい順。
 // 以前は失敗も上に固定していたが、36 分前の failed が直近の success より上に来て

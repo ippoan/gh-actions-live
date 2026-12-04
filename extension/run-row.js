@@ -94,3 +94,21 @@ export function parseRow(row) {
     duration: (row.querySelector(DURATION)?.textContent || '').replace(/\s+/g, ' ').trim()
   };
 }
+
+// 終わりの知らせを取りこぼして「実行中」のまま残った run の key (Refs #62)。
+// ダッシュボードの run は repo を読み直しても消さずに重ねるので、取りこぼした run は Actions ページから
+// 押し出されると誰も上書きしない (nuxt-dtako-admin CI #2993 が 11/21 に失敗で終わったのに 12/4 まで実行中)。
+// その repo の、ページの一番古い run より前に始まって、ページに居ない実行中の run を返す。
+// stored: [key, run] の並び (run は repo / checkSuiteId / status / at を持つ)、page: 読み直したページの run
+export const ACTIVE = /running|queued|progress|waiting|pending|request/i;
+export function missedRunning(stored, repo, page) {
+  const times = page.map(r => r.at).filter(Boolean).sort();
+  if (!times.length) return [];
+  const oldest = times[0];
+  const onPage = new Set(page.map(r => String(r.checkSuiteId)));
+  const keys = [];
+  for (const [key, r] of stored) {
+    if (r.repo === repo && !onPage.has(String(r.checkSuiteId)) && ACTIVE.test(r.status || '') && r.at && r.at < oldest) keys.push(key);
+  }
+  return keys;
+}
