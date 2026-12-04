@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::watch::{field, is_active, is_bad};
+use crate::watch::{field, is_active, is_bad, run_key};
 
 pub const TOOL: &str = "actions_dashboard";
 /// ビュー専用 (モデルには出さない)。repo ごとの run を structuredContent で返す
@@ -78,6 +78,43 @@ pub fn state_class(status: &str) -> &'static str {
 fn run_time(r: &Value) -> String {
     let at = field(r, "at");
     if at.is_empty() { field(r, "seenAt") } else { at }
+}
+
+/// 終わりの知らせ (events) を取りこぼした「実行中」の run を、snapshot に照らして捨てる。捨てた key を返す。
+///
+/// snapshot は Actions ページに今出ている run だけで、bridge はそれを置き換えずに重ねる (lib.rs)。
+/// 取りこぼした run は Actions ページから押し出されると誰も上書きせず、何週間も「実行中」のまま残った
+/// (nuxt-dtako-admin CI #2993: 11/21 に失敗で終わったのに 12/4 まで currently running)。
+/// その repo の snapshot の一番古い run より前に始まって snapshot に居ない実行中の run は、ページから
+/// 押し出された = 結果が分からないので捨てる。本当にまだ走っていれば、終わったときの events で戻る
+pub fn prune_missed(runs: &mut HashMap<String, Value>, snapshot: &[Value]) -> Vec<String> {
+    let mut oldest: HashMap<String, String> = HashMap::new();
+    for r in snapshot {
+        let t = run_time(r);
+        if t.is_empty() {
+            continue;
+        }
+        let o = oldest.entry(field(r, "repo")).or_insert_with(|| t.clone());
+        if t < *o {
+            *o = t;
+        }
+    }
+    let shown: std::collections::HashSet<String> = snapshot.iter().map(run_key).collect();
+    let stale: Vec<String> = runs
+        .iter()
+        .filter(|(k, r)| {
+            let t = run_time(r);
+            !shown.contains(*k)
+                && is_active(&field(r, "status"))
+                && !t.is_empty()
+                && oldest.get(&field(r, "repo")).is_some_and(|o| t < *o)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &stale {
+        runs.remove(k);
+    }
+    stale
 }
 
 /// 拡張の push (events) で初めて現れた run に、その event の観測時刻 `t` を `seenAt` として持たせる。
@@ -307,6 +344,37 @@ mod tests {
         .enumerate()
         .map(|(i, r)| (i.to_string(), r))
         .collect()
+    }
+
+    fn keyed(list: &[Value]) -> HashMap<String, Value> {
+        list.iter().map(|r| (run_key(r), r.clone())).collect()
+    }
+
+    #[test]
+    fn prune_missed_drops_running_runs_pushed_off_the_page() {
+        let stuck = json!({ "repo": "o/a", "workflow": "CI", "run": "1", "status": "currently running", "at": "2026-11-21T02:31:21Z" });
+        let old_ok = json!({ "repo": "o/a", "workflow": "CI", "run": "0", "status": "completed successfully", "at": "2026-11-20T00:00:00Z" });
+        let other = json!({ "repo": "o/b", "workflow": "CI", "run": "5", "status": "queued", "at": "2026-11-01T00:00:00Z" });
+        let mut runs = keyed(&[stuck.clone(), old_ok.clone(), other.clone()]);
+        let snap = [json!({ "repo": "o/a", "workflow": "CI", "run": "9", "status": "completed successfully", "at": "2026-12-04T00:00:00Z" })];
+        runs.extend(keyed(&snap));
+        assert_eq!(prune_missed(&mut runs, &snap), vec![run_key(&stuck)]);
+        assert!(runs.contains_key(&run_key(&old_ok)), "終わった run は残す");
+        assert!(runs.contains_key(&run_key(&other)), "snapshot に無い repo は触らない");
+    }
+
+    #[test]
+    fn prune_missed_keeps_running_runs_that_may_still_be_on_the_page() {
+        // snapshot の一番古い run より新しい / 時刻の無い (push で現れたばかり) 実行中は残す
+        let newer = json!({ "repo": "o/a", "workflow": "CI", "run": "3", "status": "in progress", "at": "2026-12-04T01:00:00Z" });
+        let no_time = json!({ "repo": "o/a", "workflow": "CI", "run": "4", "status": "queued" });
+        let mut runs = keyed(&[newer, no_time]);
+        let snap = [json!({ "repo": "o/a", "workflow": "CI", "run": "2", "status": "failed", "at": "2026-12-04T00:00:00Z" })];
+        assert!(prune_missed(&mut runs, &snap).is_empty());
+        // snapshot に時刻が 1 つも無ければ何もしない (起動直後の空 / 読み込み前の snapshot)
+        let mut runs = keyed(&[json!({ "repo": "o/a", "workflow": "CI", "run": "1", "status": "queued", "at": "2026-01-01T00:00:00Z" })]);
+        assert!(prune_missed(&mut runs, &[json!({ "repo": "o/a", "workflow": "CI", "run": "2", "status": "queued" })]).is_empty());
+        assert!(prune_missed(&mut runs, &[]).is_empty());
     }
 
     #[test]
