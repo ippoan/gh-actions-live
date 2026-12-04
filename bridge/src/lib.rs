@@ -221,6 +221,9 @@ impl Hub {
                 for r in &list {
                     self.runs.insert(run_key(r), r.clone());
                 }
+                for k in mcp::prune_missed(&mut self.runs, &list) {
+                    println!("snapshot: 終わりの知らせを取りこぼした実行中の run を捨てた ({k})");
+                }
                 let running = list.iter().filter(|r| is_active(&field(r, "status"))).count();
                 let bad = list.iter().filter(|r| is_bad(&field(r, "status"))).count();
                 let mut repos: Vec<String> = Vec::new();
