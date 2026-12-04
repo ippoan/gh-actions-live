@@ -148,3 +148,21 @@ test('embeddedData 全体 → run と購読 channel (repo の workflow_runs と 
   assert.deepEqual(got.channels, [['workflow_runs:1342560199', route], ['check_suites:106662649040', RUN.aliveChannel]]);
   assert.equal(runsFromEmbedded({ payload: {} }), null);
 });
+
+test('missedRunning: ページの一番古い run より前に始まり、ページに居ない実行中だけ返す', async () => {
+  const { missedRunning } = await import('../extension/run-row.js');
+  const run = (id, status, at, repo = 'o/a') => [`${repo}#${id}`, { repo, checkSuiteId: id, status, at }];
+  const stored = new Map([
+    run('1', 'currently running', '2026-11-21T02:31:21Z'),     // 押し出された実行中 → 返す
+    run('2', 'failed', '2026-11-20T00:00:00Z'),                // 終わった run → 触らない
+    run('3', 'queued', '2026-12-04T01:00:00Z'),                // ページの一番古いより新しい → 触らない
+    run('4', 'queued', null),                                  // 時刻の無い run (push で現れたばかり) → 触らない
+    run('5', 'currently running', '2026-11-01T00:00:00Z', 'o/b'), // 別 repo → 触らない
+    run('9', 'currently running', '2026-12-04T00:00:00Z'),     // ページに居る → 触らない
+  ]);
+  const page = [{ checkSuiteId: '9', at: '2026-12-04T00:00:00Z' }, { checkSuiteId: '8', at: '2026-12-04T02:00:00Z' }];
+  assert.deepEqual(missedRunning(stored, 'o/a', page), ['o/a#1']);
+  // ページに時刻が 1 つも無い (読めなかった / 空) ときは何もしない
+  assert.deepEqual(missedRunning(stored, 'o/a', [{ checkSuiteId: '9', at: null }]), []);
+  assert.deepEqual(missedRunning(stored, 'o/a', []), []);
+});
