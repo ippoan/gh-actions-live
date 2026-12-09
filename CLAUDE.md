@@ -97,6 +97,10 @@ Chrome 拡張 (`extension/`。Linux の headless Chromium = `linux-browser/` が
   (disable_reasons `1<<24`) で無効化されて service worker ごと消える (Chrome 133+ の「unpacked はデベロッパー モードのときだけ」)。
   起動時は `--load-extension` の分だけ有効になるので、壊れるのは reload したときだけ。止まったら
   `node linux-browser/developer-mode.mjs` で戻る (再起動不要)
+  **Chromium が生きたまま拡張だけ bridge から外れることがある** (2026-12-09)。落ちていないので Restart は効かない →
+  `chromium.sh` は起動後に 1 分ごと bridge を見て、bridge は応答しているのに `extension@` が 5 回続けて居なければ Chromium を止めて終わる (#89)。
+  Chromium は snap の scope に移るので `systemctl status` に bash しか出ないのは正常。手で戻すのは `claude-spawn -G` (起動パネルのボタン)。
+  `~/.local/bin/gh-actions-browser` は作業ツリーへの symlink なので、`chromium.sh` を書き換えたら browser を restart する (動いている bash が続きを読み違える)
 
 ## 検証
 - CI: JS 構文 / `npm test` / manifest 整合 / 参照ファイル実在 / bridge の `cargo test`
