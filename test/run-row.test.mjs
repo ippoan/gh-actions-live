@@ -1,7 +1,7 @@
 // run 行の読み取り (extension/run-row.js) の単体テスト。DOM は使わず偽の row で回す。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRow, GH, actionsPath, statusText, parseEmbeddedRun, runsFromEmbedded } from '../extension/run-row.js';
+import { parseRow, GH, actionsPath, statusText, parseEmbeddedRun, runsFromEmbedded, triggerOf, prFromBranchCommits } from '../extension/run-row.js';
 
 const el = (textContent, attrs = {}) => ({ textContent, getAttribute: name => attrs[name] ?? null });
 
@@ -114,7 +114,7 @@ test('embeddedData の run → parseRow と同じ形', () => {
     href: 'https://github.com/ippoan/gh-actions-live/actions/runs/39361283062',
     status: 'completed successfully', run: '93', workflow: 'CI',
     title: 'feat(extension): ダッシュボードのカードに run の実行時間を出す (#55)',
-    ref: 'main', by: 'ippoan-ci-bot', at: '2026-10-20T02:52:42Z', duration: '27s'
+    ref: 'main', by: 'ippoan-ci-bot', at: '2026-10-20T02:52:42Z', duration: '27s', pr: '', sha: ''
   });
 });
 
@@ -165,4 +165,39 @@ test('missedRunning: ページの一番古い run より前に始まり、ペー
   // ページに時刻が 1 つも無い (読めなかった / 空) ときは何もしない
   assert.deepEqual(missedRunning(stored, 'o/a', [{ checkSuiteId: '9', at: null }]), []);
   assert.deepEqual(missedRunning(stored, 'o/a', []), []);
+});
+
+// ippoan/alc-app の 2026-12-10 の実物 (description だけ)
+test('pull_request の run → PR 番号、push の run → コミット', () => {
+  const pr = parseEmbeddedRun({ ...RUN, description: { primaryText: 'Pull request', linkText: '#892', linkUrl: '/ippoan/alc-app/pull/892', action: 'opened' } });
+  assert.equal(pr.pr, '892'); assert.equal(pr.sha, '');
+  const push = parseEmbeddedRun({ ...RUN, description: { primaryText: 'Commit', linkText: 'a795b53', linkUrl: '/ippoan/alc-app/commit/a795b538435c276e939e4c0d39bf2d4c1bc8024a', action: 'pushed' } });
+  assert.equal(push.pr, '55'); assert.equal(push.sha, 'a795b538435c276e939e4c0d39bf2d4c1bc8024a');   // RUN の title が (#55) で終わる
+  const cut = parseEmbeddedRun({ ...RUN, title: 'feat(cam-ext): 拡張の入れ方に 32 ビットの Windows (Windows 7 の PC 等) 向けの alc-cam…',
+    description: { primaryText: 'Commit', linkUrl: '/ippoan/alc-app/commit/90aeec57b19c9198c8b955475f3ec89e90cf5baa' } });
+  assert.deepEqual([cut.pr, cut.sha], ['', '90aeec57b19c9198c8b955475f3ec89e90cf5baa']);   // 切られた title → branch_commits で引く
+  const manual = parseEmbeddedRun({ ...RUN, description: { primaryText: 'Manually run', actorName: 'x' } });
+  assert.deepEqual([manual.pr, manual.sha], ['', '']);
+  assert.deepEqual(triggerOf('/o/r/pull/12/'), { pr: '12', sha: '' });
+  // squash merge の title 末尾 (#N) が残っていれば fetch せずに取る。切られた title (…) では取れない
+  assert.deepEqual(triggerOf('/o/r/commit/abcdef1', 'fix: x (#229)'), { pr: '229', sha: 'abcdef1' });
+  assert.deepEqual(triggerOf('/o/r/commit/abcdef1', 'feat: 長い説明 (#2…'), { pr: '', sha: 'abcdef1' });
+  assert.deepEqual(triggerOf(undefined, 'Tag Release (#3)'), { pr: '', sha: '' });   // コミットの無い run の title は信じない
+  assert.deepEqual(triggerOf(null), { pr: '', sha: '' });
+});
+
+test('1 run の partial (旧形式の行) からも PR / コミットを読む', () => {
+  const pull = fakeRow({ select: { 'a[aria-label]': RUN_LINK, 'a[href*="/pull/"]': el('#892', { href: '/ippoan/alc-app/pull/892' }) } });
+  assert.equal(parseRow(pull).pr, '892');
+  const commit = fakeRow({ select: { 'a[aria-label]': RUN_LINK, 'a[href*="/commit/"]': el('a795b53', { href: '/ippoan/alc-app/commit/a795b538435c276e939e4c0d39bf2d4c1bc8024a' }) } });
+  assert.deepEqual([parseRow(commit).pr, parseRow(commit).sha], ['229', 'a795b538435c276e939e4c0d39bf2d4c1bc8024a']);   // RUN_LINK の title が (#229) で終わる
+});
+
+test('branch_commits の JSON → コミットを入れた PR (タグの run も同じコミットで引ける)', () => {
+  const d = { branches: [{ branch: 'main', prs: [{ number: 892, showPrefix: false, repo: { name: 'alc-app', ownerLogin: 'ippoan' } }] }], tags: ['v0.0.683'] };
+  assert.equal(prFromBranchCommits(d, 'ippoan/alc-app'), '892');
+  assert.equal(prFromBranchCommits(d, 'IPPOAN/ALC-APP'), '892');
+  assert.equal(prFromBranchCommits(d, 'other/repo'), '');           // 他 repo の PR は採らない
+  assert.equal(prFromBranchCommits({ branches: [{ branch: 'main', prs: [] }], tags: [] }, 'ippoan/alc-app'), '');   // 直接 push
+  assert.equal(prFromBranchCommits(null, 'o/r'), '');
 });

@@ -27,6 +27,32 @@ export function statusText({ status, conclusion } = {}) {
   return STATUS[st] || word(st);
 }
 
+// run を起こしたもののリンク (`/<repo>/pull/892` か `/<repo>/commit/<sha>`) → PR 番号 / コミット。
+// pull_request の run は「Pull request #892」で PR 番号が直接ある。push (main・タグ) の run はコミットしか無いので、
+// PR はコミットから引く (prFromBranchCommits。dashboard.js が /branch_commits/<sha> を読む)
+// title を渡すと、コミットの run は squash merge の末尾 `(#892)` から PR を取る (fetch 不要)。
+// ただし Actions ページの title は長いと「…」で切られて `(#N)` が消える (alc-app CI #2306〜#2309 で実測) ので、
+// それでも分からない run だけ branch_commits で引く
+export function triggerOf(href, title = '') {
+  const u = String(href || '');
+  const sha = /\/commit\/([0-9a-f]{7,40})\/?$/.exec(u)?.[1] || '';
+  const pr = /\/pull\/(\d+)\/?$/.exec(u)?.[1] || (sha && /\(#(\d+)\)\s*$/.exec(String(title || ''))?.[1]) || '';
+  return { pr, sha };
+}
+
+// GitHub のコミット画面が使う `/<repo>/branch_commits/<sha>` の JSON → そのコミットを入れた PR の番号 ('' = 無い)。
+// 形: {"branches":[{"branch":"main","prs":[{"number":892,"repo":{"name":"alc-app","ownerLogin":"ippoan"}}]}],"tags":["v0.0.683"]}
+// タグの run もタグが指すコミット (= main に merge したコミット) で引けるので、元の PR が分かる。他 repo の PR は採らない
+export function prFromBranchCommits(data, repo) {
+  for (const b of data?.branches || []) {
+    for (const p of b?.prs || []) {
+      const same = !repo || !p?.repo || `${p.repo.ownerLogin}/${p.repo.name}`.toLowerCase() === repo.toLowerCase();
+      if (same && Number.isInteger(p?.number)) return String(p.number);
+    }
+  }
+  return '';
+}
+
 // React 版 Actions ページの JSON (`payload.allWorkflowRunsRoute`) の run 1 件 → parseRow と同じ形
 export function parseEmbeddedRun(w) {
   const topic = decodeChannel(w?.aliveChannel || '');
@@ -40,7 +66,8 @@ export function parseEmbeddedRun(w) {
     ref: (w.branch?.title || '').trim().slice(0, 40),
     by: (w.description?.actorName || '').replace(/\[bot\]$/, ''),   // partial の行は `[bot]` を付けない
     at: w.createdAt?.timestamp || null,
-    duration: w.timing?.kind === 'WORKFLOW_RUN_TIMING_KIND_DURATION' ? (w.timing.text || '') : ''
+    duration: w.timing?.kind === 'WORKFLOW_RUN_TIMING_KIND_DURATION' ? (w.timing.text || '') : '',
+    ...triggerOf(w.description?.linkUrl, w.title)
   };
 }
 
@@ -91,7 +118,10 @@ export function parseRow(row) {
     ref: refEl ? refEl.textContent.trim().slice(0, 40) : '',
     by: by ? by[1] : '',
     at: row.querySelector('relative-time')?.getAttribute('datetime') || null,
-    duration: (row.querySelector(DURATION)?.textContent || '').replace(/\s+/g, ' ').trim()
+    duration: (row.querySelector(DURATION)?.textContent || '').replace(/\s+/g, ' ').trim(),
+    // 「Pull request #892 opened by …」なら PR、「Commit a795b53 pushed by …」ならコミットのリンクがある
+    ...triggerOf(row.querySelector('a[href*="/pull/"]')?.getAttribute('href') ||
+                 row.querySelector('a[href*="/commit/"]')?.getAttribute('href'), m[4].trim())
   };
 }
 

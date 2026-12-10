@@ -189,6 +189,8 @@ pub fn dashboard(order: &[String], runs: &HashMap<String, Value>, connected: boo
                     "workflow": field(r, "workflow"), "run": field(r, "run"), "status": field(r, "status"),
                     "state": state_class(&field(r, "status")), "title": field(r, "title"), "ref": field(r, "ref"),
                     "by": field(r, "by"), "href": field(r, "href"), "at": run_time(r), "duration": field(r, "duration"),
+                    // run の元の PR の番号 (拡張が付ける。push の run はコミットから引いた値。分からなければ "")
+                    "pr": field(r, "pr"),
                 })).collect::<Vec<_>>(),
             })
         })
@@ -399,6 +401,16 @@ mod tests {
         assert_eq!((b["active"].as_u64(), b["bad"].as_u64()), (Some(1), Some(0)));
         assert_eq!(field(&d["repos"][1]["runs"][0], "run"), "2"); // 新しい順
         assert_eq!(d["totalRuns"], 4);
+    }
+
+    #[test]
+    fn passes_pr_number_through() {
+        let mut rs = HashMap::new();
+        rs.insert("a".into(), json!({ "repo": "o/a", "workflow": "CI", "run": "2", "status": "failed", "at": "2026-11-12T01:00:00Z", "pr": "892" }));
+        rs.insert("b".into(), json!({ "repo": "o/a", "workflow": "CI", "run": "1", "status": "failed", "at": "2026-11-12T00:00:00Z" }));
+        let d = dashboard(&[], &rs, true, &Query::default());
+        assert_eq!(field(&d["repos"][0]["runs"][0], "pr"), "892");
+        assert_eq!(d["repos"][0]["runs"][1]["pr"], ""); // 古い拡張 / 分からない run は空
     }
 
     #[test]

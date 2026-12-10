@@ -9,7 +9,7 @@
 import { createBridge } from './bridge-client.js';
 import { applySeedConfig, configPatch } from './seed-config.js';
 import { createAliveWatchdog } from './alive-watchdog.js';
-import { GH, parseRow, actionsPath, decodeChannel, runsFromEmbedded, missedRunning, ACTIVE } from './run-row.js';
+import { GH, parseRow, actionsPath, decodeChannel, runsFromEmbedded, missedRunning, ACTIVE, prFromBranchCommits } from './run-row.js';
 import { runTime, sortReposByRecent } from './repo-order.js';
 import { replaceRepoChannels, mergeRepoChannels, dropReposNotIn, allTokens, repoForTopic } from './channel-store.js';
 import { loginVerdict, createLoginTracker } from './login-state.js';
@@ -75,10 +75,59 @@ function ingestChannels(doc, repo, mode = 'replace', extra = []) {
 function apply(repo, r) {
   const key = `${repo}#${r.checkSuiteId}`;
   const prev = state.runs.get(key);
-  state.runs.set(key, { repo, ...r, seenAt: new Date().toISOString() });
+  // push の run の PR はコミットから引いた値 (resolvePrs) を持ち越す。読み直すたびに一度消えると、
+  // その間に bridge へ送った snapshot / events で PR が抜ける
+  const pr = r.pr || prCache.get(`${repo}@${r.sha}`) || (r.sha && prev?.sha === r.sha ? prev.pr : '') || '';
+  state.runs.set(key, { repo, ...r, pr, seenAt: new Date().toISOString() });
+  if (pr === '' && r.sha) prWanted = true;
   if (prev && prev.status === r.status) return null;
   return { repo, from: prev?.status, label: r.status, workflow: r.workflow, run: r.run,
-           ref: r.ref, title: r.title, href: r.href, runId: r.runId, by: r.by, t: new Date().toISOString() };
+           ref: r.ref, title: r.title, href: r.href, runId: r.runId, by: r.by, pr, t: new Date().toISOString() };
+}
+
+/* ---------------- run → PR 番号 ---------------- */
+// pull_request の run は Actions ページに PR 番号がある。push の run (main・タグ) はコミットしか無いので、
+// GitHub のコミット画面が使う /<repo>/branch_commits/<sha> (数百バイトの JSON) で PR を引く。API は叩かない。
+// コミットと PR の対応は変わらないので、見つかったものは chrome.storage.local に覚えて 1 コミット 1 回だけ取る。
+// 見つからなかったもの (直接 push 等) は 1 時間後に取り直す (後から PR に入ることがある)。ページに居る run の分だけ
+const PR_CACHE_KEY = 'prBySha', PR_CACHE_MAX = 3000, PR_MISS_RETRY_MS = 3600 * 1000;
+const prCache = new Map();          // "repo@sha" -> "892"
+const prMissAt = new Map();         // "repo@sha" -> 見つからなかった時刻
+let prLoaded = false, prBusy = false, prWanted = false;
+async function resolvePrs() {
+  if (prBusy) { prWanted = true; return; }
+  prBusy = true;
+  try {
+    if (!prLoaded) {
+      const saved = (await chrome.storage.local.get(PR_CACHE_KEY))[PR_CACHE_KEY] || {};
+      for (const [k, v] of Object.entries(saved)) if (!prCache.has(k)) prCache.set(k, v);
+      prLoaded = true;
+    }
+    do {
+      prWanted = false;
+      let changed = false, found = 0;
+      for (const r of state.runs.values()) {
+        if (r.pr || !r.sha) continue;
+        const k = `${r.repo}@${r.sha}`;
+        if (!prCache.has(k) && !(Date.now() - (prMissAt.get(k) || 0) < PR_MISS_RETRY_MS)) {
+          try {
+            const res = await fetch(`${GH}/${r.repo}/branch_commits/${r.sha}`,
+              { credentials: 'include', headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const pr = prFromBranchCommits(await res.json(), r.repo);
+            if (pr) { prCache.set(k, pr); found++; } else prMissAt.set(k, Date.now());
+          } catch (e) { prMissAt.set(k, Date.now()); log(`${r.repo}: コミット ${r.sha.slice(0, 7)} の PR を引けない`, String(e)); }
+        }
+        const pr = prCache.get(k);
+        if (pr) { r.pr = pr; changed = true; }
+      }
+      if (found) {
+        const keep = [...prCache].slice(-PR_CACHE_MAX);   // Map は入れた順。古いものから捨てる
+        await chrome.storage.local.set({ [PR_CACHE_KEY]: Object.fromEntries(keep) });
+      }
+      if (changed) { render(); bridge.send({ type: 'snapshot', runs: snapshot() }); }
+    } while (prWanted);
+  } finally { prBusy = false; }
 }
 
 // Actions ページ = スナップショット。全 run が畳まれずに入っている。
@@ -149,6 +198,7 @@ function debounce(key, fn, ms = 700) {
 }
 
 async function announce(events) {
+  if (prWanted) resolvePrs();
   if (!events.length) return;
   render();
   bridge.send({ type: 'events', events });
@@ -309,7 +359,7 @@ function render() {
 
 const snapshot = () => [...state.runs.values()].map(r => ({
   repo: r.repo, workflow: r.workflow, run: r.run, status: r.status, ref: r.ref,
-  title: r.title, href: r.href, runId: r.runId, by: r.by, at: r.at, duration: r.duration
+  title: r.title, href: r.href, runId: r.runId, by: r.by, at: r.at, duration: r.duration, pr: r.pr || ''
 }));
 
 const login = createLoginTracker();   // boot ごとのログイン判定。変わったときだけ bridge へ送る
@@ -411,6 +461,7 @@ async function boot() {
   }
   render();
   bridge.send({ type: 'snapshot', runs: snapshot() });   // 読み込み後の状態で bridge を上書きする。reload 直後は hello 時の snapshot が 0 件で、その間に終わった run が bridge に「実行中」のまま残った
+  resolvePrs();      // push の run の PR をコミットから引く (引けたら snapshot を送り直す)
   alive.onBoot();    // 未接続なら無条件で close → connect (CONNECTING で固まった relay もここで叩き直す)
   bridge.ensure();
 }
