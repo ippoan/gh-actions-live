@@ -144,7 +144,20 @@ impl<'a> Query<'a> {
     }
 }
 
+/// 一覧に出す run 1 本の形
+fn run_view(r: &Value) -> Value {
+    json!({
+        "workflow": field(r, "workflow"), "run": field(r, "run"), "status": field(r, "status"),
+        "state": state_class(&field(r, "status")), "title": field(r, "title"), "ref": field(r, "ref"),
+        "by": field(r, "by"), "href": field(r, "href"), "at": run_time(r), "duration": field(r, "duration"),
+        // run の元の PR の番号 (拡張が付ける。push の run はコミットから引いた値。分からなければ "")
+        "pr": field(r, "pr"),
+    })
+}
+
 /// ビューに渡す形。repo ごとに 実行中 → 新しい順 で並べ、上限で切る。
+/// 上限で押し出された失敗は `olderBad` で別に返す: run の多い repo では失敗が数分で新しい成功に押し出され、
+/// 起動パネルに出ず `claude-spawn -D` でも対処済みにできなかった。ビューと要約は `runs` だけを見る
 /// repo の並びは直近に run が動いた順 (run の無い repo は末尾、同時刻は `order` の順)
 pub fn dashboard(order: &[String], runs: &HashMap<String, Value>, connected: bool, q: &Query) -> Value {
     let mut by_repo: Vec<(String, Vec<&Value>)> = order.iter().map(|r| (r.clone(), Vec::new())).collect();
@@ -183,15 +196,11 @@ pub fn dashboard(order: &[String], runs: &HashMap<String, Value>, connected: boo
             let active = list.iter().filter(|r| state_class(&field(r, "status")) == "run").count();
             let bad = list.iter().filter(|r| state_class(&field(r, "status")) == "bad").count();
             total += list.len();
+            let rest = list.split_off(list.len().min(MAX_RUNS_PER_REPO));
             json!({
-                "repo": repo, "total": list.len(), "active": active, "bad": bad,
-                "runs": list.iter().take(MAX_RUNS_PER_REPO).map(|r| json!({
-                    "workflow": field(r, "workflow"), "run": field(r, "run"), "status": field(r, "status"),
-                    "state": state_class(&field(r, "status")), "title": field(r, "title"), "ref": field(r, "ref"),
-                    "by": field(r, "by"), "href": field(r, "href"), "at": run_time(r), "duration": field(r, "duration"),
-                    // run の元の PR の番号 (拡張が付ける。push の run はコミットから引いた値。分からなければ "")
-                    "pr": field(r, "pr"),
-                })).collect::<Vec<_>>(),
+                "repo": repo, "total": list.len() + rest.len(), "active": active, "bad": bad,
+                "runs": list.into_iter().map(run_view).collect::<Vec<_>>(),
+                "olderBad": rest.into_iter().filter(|r| state_class(&field(r, "status")) == "bad").map(run_view).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -422,6 +431,23 @@ mod tests {
         assert_eq!(d["repos"][0]["runs"].as_array().unwrap().len(), MAX_RUNS_PER_REPO);
         assert_eq!(d["repos"][0]["total"], 20);
         assert_eq!(dashboard(&[], &runs(), true, &Query { repo: Some("B"), since: None })["repos"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failures_pushed_off_the_cap_go_to_older_bad() {
+        // 一番古い 0 と 1 が失敗、残りは成功。19 も失敗だが上限の内側なので runs にだけ出る
+        let many: HashMap<String, Value> = (0..20)
+            .map(|i| (i.to_string(), json!({ "repo": "o/a", "workflow": "CI", "run": i.to_string(), "status": if i < 2 || i == 19 { "failed" } else { "completed successfully" }, "href": format!("h{i}"), "at": format!("2026-11-12T00:{i:02}:00Z") })))
+            .collect();
+        let d = dashboard(&[], &many, true, &Query::default());
+        let r = &d["repos"][0];
+        let nums = |k: &str| r[k].as_array().unwrap().iter().map(|x| field(x, "run")).collect::<Vec<_>>();
+        assert_eq!(nums("olderBad"), ["1", "0"]);
+        assert_eq!(nums("runs").len(), MAX_RUNS_PER_REPO);
+        assert_eq!((&r["total"], &r["bad"], &r["olderBad"][0]["href"]), (&json!(20), &json!(3), &json!("h1")));
+        // 要約は runs だけを見る (後の成功が見えないので、古い失敗を「最新が赤」と言わない)
+        let s = summary(&d);
+        assert!(s.contains("CI #19: failed") && !s.contains("CI #1:") && !s.contains("CI #0:"), "{s}");
     }
 
     #[test]
