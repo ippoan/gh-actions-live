@@ -210,6 +210,8 @@ bridge 自体の出力 (全 repo の変化・接続ログ) は `journalctl --use
   例外: workflow 名に `retest` を含む run (`Release Wave Retest`) の失敗は条件に関係なく全 /watch に
   `retest 失敗 (全 watch へ): …` の 1 行で届く (backend の更新で front 側 repo の retest が走るため)。
   条件なしは 400 (全量が流れるのを防ぐ。本当に全部見るなら `all=1`)
+  `quiet=1` を足すと途中経過 (queued ⇄ running) を出さない。失敗はすぐ 1 行、成功は見えている run が全部
+  終わったときに 1 行にまとめる (pr-bridge-watch はこれで繋ぐ)
   - 繋いだ時点の状態を bridge の写しから出す (進行中の run と、`run` 指定の run)。
     既に終わった run を指定しても待ちぼうけにならない
   - `run` を指定すると、その run が全部終わった時点で bridge が socket を閉じる (= Monitor の見張りが終わる)。
@@ -278,7 +280,7 @@ Bash の `tool.call` を包み、`gh pr create` / `pr-push.sh` が成功して P
 
 1. `gh pr view <url> --json headRefName` で branch を取る (失敗したら command の `--head`)
 2. bridge の `GET /` で生死を見る
-3. `$.tool.call({ tool: 'Monitor', ws: { url: 'ws://127.0.0.1:8799/watch?repo=…&ref=<branch>' }, persistent: true })`
+3. `$.tool.call({ tool: 'Monitor', ws: { url: 'ws://127.0.0.1:8799/watch?repo=…&ref=<branch>&quiet=1' }, persistent: true })`
 4. 結果に context を 1 行足す (「繋いだ (task …)。gh run list で polling しない」)
 
 bridge が落ちている / Monitor が拒否されたときは張らずに、自分で張る `Monitor(...)` の引数を context に書く

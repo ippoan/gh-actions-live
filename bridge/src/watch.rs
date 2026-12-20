@@ -58,6 +58,8 @@ pub struct Filter {
     workflow: Vec<String>,
     by: Vec<String>,
     all: bool,
+    /// 途中経過を出さない。失敗はすぐ、成功は見えている run が全部終わったときに 1 行にまとめる
+    quiet: bool,
 }
 
 impl Filter {
@@ -74,7 +76,11 @@ impl Filter {
                     f.all = true;
                     continue;
                 }
-                _ => return Err(format!("知らない条件: {k} (repo / ref / run / workflow / by / all)")),
+                "quiet" => {
+                    f.quiet = true;
+                    continue;
+                }
+                _ => return Err(format!("知らない条件: {k} (repo / ref / run / workflow / by / all / quiet)")),
             };
             if !v.is_empty() {
                 list.push(v.clone());
@@ -107,11 +113,13 @@ pub struct Watch {
     seen: HashMap<String, (String, String)>,
     /// 条件外で流した retest 失敗 (run_key + 状態)。`seen` に混ぜると `done()` の判定が狂う
     broadcast: HashSet<String>,
+    /// quiet のとき、まだ知らせていない成功 (`<workflow> #<run>`)
+    finished: Vec<String>,
 }
 
 impl Watch {
     pub fn new(filter: Filter) -> Self {
-        Self { filter, seen: HashMap::new(), broadcast: HashSet::new() }
+        Self { filter, seen: HashMap::new(), broadcast: HashSet::new(), finished: Vec::new() }
     }
 
     pub fn on_message(&mut self, msg: &Value) -> Vec<String> {
@@ -140,6 +148,9 @@ impl Watch {
             }
             _ => {}
         }
+        if !self.finished.is_empty() && self.seen.values().all(|(_, s)| !is_active(s)) {
+            out.push(format!("実行中の run は無い。成功: {}", std::mem::take(&mut self.finished).join(", ")));
+        }
         out
     }
 
@@ -152,7 +163,11 @@ impl Watch {
         }
         let from = prev.unwrap_or_else(|| from.to_string());
         self.seen.insert(key, (field(e, "run"), status.to_string()));
-        out.push(fmt_line(e, &from, status));
+        if !self.filter.quiet || is_bad(status) {
+            out.push(fmt_line(e, &from, status));
+        } else if !is_active(status) {
+            self.finished.push(format!("{} {} #{}", field(e, "repo"), field(e, "workflow"), field(e, "run")));
+        }
     }
 
     /// run 指定の番号が全部見えていて、見えたものが全部終わっている
@@ -249,10 +264,29 @@ mod tests {
     }
 
     #[test]
+    fn quiet_shows_failures_at_once_and_successes_in_one_line_when_nothing_runs() {
+        let ev = |run: &str, label: &str| json!({ "type": "events", "events": [
+            { "repo": "o/r", "workflow": "CI", "run": run, "label": label, "ref": "b" },
+        ] });
+        let mut w = watch(&[("ref", "b"), ("quiet", "1")]);
+        for (run, label) in [("1", "queued"), ("2", "queued"), ("3", "currently running"), ("1", "currently running")] {
+            assert!(w.on_message(&ev(run, label)).is_empty());
+        }
+        assert!(w.on_message(&ev("1", "completed successfully")).is_empty());
+        assert_eq!(w.on_message(&ev("2", "failed")), ["o/r CI #2: queued → failed [b]"]);
+        assert_eq!(w.on_message(&ev("3", "completed successfully")), ["実行中の run は無い。成功: o/r CI #1, o/r CI #3"]);
+        // 同じ知らせが重なっても、後から別の run が動いても、前の成功を出し直さない
+        assert!(w.on_message(&ev("3", "completed successfully")).is_empty());
+        assert!(w.on_message(&ev("4", "queued")).is_empty());
+        assert_eq!(w.on_message(&ev("4", "completed successfully")), ["実行中の run は無い。成功: o/r CI #4"]);
+    }
+
+    #[test]
     fn rejects_missing_or_unknown_conditions() {
         assert!(Filter::parse(&[]).is_err());
         assert!(Filter::parse(&[("repo".into(), String::new())]).is_err());
         assert!(Filter::parse(&[("branch".into(), "x".into())]).is_err());
+        assert!(Filter::parse(&[("quiet".into(), "1".into())]).is_err());
         assert!(Filter::parse(&[("all".into(), "1".into())]).is_ok());
     }
 }

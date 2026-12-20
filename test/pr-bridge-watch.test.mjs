@@ -51,7 +51,7 @@ test('archive の判定 (自分 / 他のセッション / live work の拒否) �
 });
 
 test('/watch と状態の URL', () => {
-  assert.equal(watchUrlOf('ws://127.0.0.1:8799/', 'o/r', 'claude/x-1'), 'ws://127.0.0.1:8799/watch?repo=o%2Fr&ref=claude%2Fx-1');
+  assert.equal(watchUrlOf('ws://127.0.0.1:8799/', 'o/r', 'claude/x-1'), 'ws://127.0.0.1:8799/watch?repo=o%2Fr&ref=claude%2Fx-1&quiet=1');
   assert.equal(statusUrlOf('ws://127.0.0.1:8799'), 'http://127.0.0.1:8799/');
   assert.equal(statusUrlOf('wss://b.example/'), 'https://b.example/');
 });
@@ -124,7 +124,7 @@ test('PR 作成に成功したら branch の /watch に Monitor を張り、cont
   const { run, calls } = harness();
   const r = await run('gh pr create --fill', PR_OUT);
   assert.equal(calls.monitor.length, 1);
-  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a' });
+  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1' });
   assert.equal(calls.monitor[0].tool, 'Monitor');
   assert.equal(calls.monitor[0].persistent, true);
   assert.equal(r.text, PR_OUT.text);
@@ -240,7 +240,7 @@ test('bridge が落ちていたら Monitor を張らず、自分で張る引数�
     const r = await run('gh pr create --fill', PR_OUT);
     assert.equal(calls.monitor.length, 0);
     assert.match(r.context[0], /bridge .* に届かない/);
-    assert.match(r.context[0], /Monitor\(\{ ws: \{ url: "ws:\/\/127\.0\.0\.1:8799\/watch\?repo=ippoan%2Fgh-actions-live&ref=feat-a" \}/);
+    assert.match(r.context[0], /Monitor\(\{ ws: \{ url: "ws:\/\/127\.0\.0\.1:8799\/watch\?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1" \}/);
   }
 });
 
@@ -268,14 +268,14 @@ test('auto mode の分類器が無判定で断ったら、自分で張れとは�
 test('無判定以外の拒否 (利用者が断った等) は従来どおり、自分で張る引数を返す', async () => {
   const { run } = harness({ monitor: () => ({ isError: true, text: "The user doesn't want to proceed with this tool use." }) });
   const r = await run('gh pr create --fill', PR_OUT);
-  assert.equal(r.context[0], 'pr-bridge-watch: Monitor を張れなかった (The user doesn\'t want to proceed with this tool use.)。自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a" }, description: "ippoan/gh-actions-live PR #46 CI [feat-a]", persistent: true, timeout_ms: 3600000 })');
+  assert.equal(r.context[0], 'pr-bridge-watch: Monitor を張れなかった (The user doesn\'t want to proceed with this tool use.)。自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1" }, description: "ippoan/gh-actions-live PR #46 CI [feat-a]", persistent: true, timeout_ms: 3600000 })');
 });
 
 test('Claude desktop でも bridge の /watch に Monitor を張る (app は CI の成功・merge を知らせない)', async () => {
   const { run, calls } = harness({ entrypoint: 'claude-desktop' });
   const r = await run('gh pr create --fill', PR_OUT);
   assert.equal(calls.monitor.length, 1);
-  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a' });
+  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1' });
   assert.equal(calls.monitor[0].persistent, undefined);
   assert.equal(calls.monitor[0].timeout_ms, 1800000);
   assert.match(r.context[0], /Monitor で繋いだ \(task t1\)/);
@@ -286,7 +286,7 @@ test('desktop で auto mode の分類器が無判定で断ったら、引数つ�
     const { run, calls } = harness({ entrypoint: 'claude-desktop', monitor });
     const r = await run('gh pr create --fill', PR_OUT);
     assert.equal(calls.monitor.length, 1);
-    assert.deepEqual(r.context.filter(c => !c.includes("actions_dashboard")), ['pr-bridge-watch: auto mode では hook から Monitor を張れない (分類器が判定を返さない)。https://github.com/ippoan/gh-actions-live/pull/46 の CI を見届けるため自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a" }, description: "ippoan/gh-actions-live PR #46 CI [feat-a]", timeout_ms: 1800000 })']);
+    assert.deepEqual(r.context.filter(c => !c.includes("actions_dashboard")), ['pr-bridge-watch: auto mode では hook から Monitor を張れない (分類器が判定を返さない)。https://github.com/ippoan/gh-actions-live/pull/46 の CI を見届けるため自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1" }, description: "ippoan/gh-actions-live PR #46 CI [feat-a]", timeout_ms: 1800000 })']);
     assert.doesNotMatch(r.context[0], /gave no verdict|Issue the action again|\n/);
   }
 });
@@ -309,7 +309,7 @@ test('env が読めなければ無判定は CLI 扱い (自分で張れとは言
 test('gh pr view が失敗したら command の --head に落ち、それも無ければ繋がない', async () => {
   const a = harness({ headRef: null, branches: ['feat-z'] });
   await a.run('gh pr create --head feat-z', PR_OUT);
-  assert.match(a.calls.monitor[0].ws.url, /ref=feat-z$/);
+  assert.match(a.calls.monitor[0].ws.url, /ref=feat-z&quiet=1$/);
   const b = harness({ headRef: null });
   const r = await b.run('gh pr create --fill', PR_OUT);
   assert.equal(b.calls.monitor.length, 0);
