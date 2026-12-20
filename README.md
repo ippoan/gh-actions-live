@@ -163,6 +163,10 @@ Windows のクリップボードからなら `Get-Clipboard | ssh <user>@<host> 
   Chrome 133 からパッケージ化されていない拡張はデベロッパー モードのときだけ有効で、オフのまま「再読込」/ bridge の `reload` を打つと
   拡張が `unsupportedDeveloperExtension` で無効化されて bridge に戻らない (起動時は `--load-extension` の分だけ有効なので気づきにくい)。
   そうなったら `node linux-browser/developer-mode.mjs` で有効に戻る
+- 起動後の `chromium.sh` は bridge を 1 分ごとに見て、bridge は応答しているのに拡張 (ダッシュボード) が 5 分続けて居なければ
+  Chromium を止めて終わる → systemd が起動し直す (#89。Chromium が生きたまま拡張だけ外れると Restart が効かないため)。
+  分数は `GH_ACTIONS_BROWSER_MISS_LIMIT`。bridge が落ちているあいだは数えない。手で戻すなら `claude-spawn -G` (起動パネルの「bridge につなぎ直す」)。
+  Chromium は snap の scope に移るので、`systemctl --user status gh-actions-browser` に bash しか出なくても落ちているとは限らない
 - GitHub のログインは使っている限り延長される (失効は約 2 週間の無操作か、パスワード変更・セッションの revoke)
 
 ## Claude から設定を入れる (github.com 経由)

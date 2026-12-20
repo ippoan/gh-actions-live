@@ -12,11 +12,19 @@
 #   1 つしか受けない (2 つ渡すと "Multiple targets are not supported in headless mode" で status 13)。
 #   前回のタブが復元されていたら閉じてから開く (ダッシュボードが 2 枚だと bridge に 2 つ繋がる)。
 #   github.com のタブ (alive の購読) は background が自分で開く
+# - 起動後は bridge を 1 分ごとに見る (#89)。bridge は応答しているのに拡張 (ダッシュボード = extension@) が
+#   MISS_LIMIT 回続けて居なければ、Chromium を止めて終わる → systemd (Restart=always) が起動し直す。
+#   Chromium が生きたまま拡張だけ外れると、落ちていないので Restart が効かない (2026-12-09)。
+#   bridge が落ちているあいだは数えない (bridge は止めない・触らない)。
+#   Chromium は snap の scope (snap.chromium.*.scope) に移るので systemctl status には bash しか出ないが、
+#   $PID は Chromium 本体で、落ちれば下の見張りが抜けてこのスクリプトも終わる
 set -euo pipefail
 DIR="$(dirname "$(readlink -f "$0")")"
 EXT="$(cd "$DIR/../extension" && pwd)"
 PROFILE="${GH_ACTIONS_BROWSER_PROFILE:-$HOME/snap/chromium/common/gh-actions-live-profile}"
 CHROMIUM="${GH_ACTIONS_BROWSER_CHROMIUM:-/snap/bin/chromium}"
+BRIDGE="${GH_ACTIONS_BRIDGE_URL:-http://127.0.0.1:8799}"
+MISS_LIMIT="${GH_ACTIONS_BROWSER_MISS_LIMIT:-5}"   # 分
 EXT_ID=oaadakmclelmnaieokjbhldfacfckaaj   # manifest.json の key から決まる (key を変えるとずれる)
 
 mkdir -p "$PROFILE"
@@ -32,7 +40,7 @@ chmod 700 "$PROFILE"
   --load-extension="$EXT" \
   about:blank &
 PID=$!
-trap 'kill "$PID" 2>/dev/null' TERM INT
+trap 'kill "$PID" "${NAP:-}" 2>/dev/null' TERM INT
 
 CDP=http://127.0.0.1:9223
 for _ in $(seq 60); do curl -sf "$CDP/json/version" >/dev/null && break; sleep 1; done
@@ -45,4 +53,22 @@ for id in $(curl -sf "$CDP/json/list" | grep -o '"id": *"[^"]*"\|"url": *"[^"]*"
   curl -sf "$CDP/json/close/$id" >/dev/null || true
 done
 curl -sf -X PUT "$CDP/json/new?$DASH" >/dev/null || echo "[gh-actions-browser] ダッシュボードを開けなかった" >&2
+miss=0
+while kill -0 "$PID" 2>/dev/null; do
+  sleep 60 & NAP=$!
+  wait "$NAP" || true
+  kill -0 "$PID" 2>/dev/null || break
+  clients="$(curl -fsS --max-time 5 "$BRIDGE/" 2>/dev/null)" || { miss=0; continue; }   # bridge が居ない: 数えない
+  if grep -q '"extension@' <<<"$clients"; then miss=0; continue; fi
+  miss=$((miss + 1))
+  echo "[gh-actions-browser] 拡張が bridge に居ない ($miss/$MISS_LIMIT 分)" >&2
+  if [ "$miss" -ge "$MISS_LIMIT" ]; then
+    echo "[gh-actions-browser] Chromium を止めて起動し直す (systemd の Restart に任せる)" >&2
+    kill "$PID" 2>/dev/null || true
+    for _ in $(seq 15); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
+    kill -KILL "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    exit 1
+  fi
+done
 wait "$PID"
