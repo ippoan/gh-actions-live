@@ -221,7 +221,7 @@ export const register: Register = (on, options) => {
               : ` (task ${taskId})。local の branch が消えたら次の Actions 通知で、archive のときはその前に自動で止める。`
         notes.push(
           `pr-bridge-watch: ${pr.url} の CI を bridge の /watch (repo=${pr.repo} ref=${ref}) に Monitor で繋いだ${stops}` +
-            'gh run list で polling しない。通知が来なければ拡張の watch 対象 repos (get-config) を確認',
+            '知らせは失敗したときと、実行中の run が無くなったときだけ。gh run list で polling しない。通知が来なければ拡張の watch 対象 repos (get-config) を確認',
         )
       } catch (err) {
         notes.push(isAutoModeNoVerdict(String(err)) ? noVerdict() : `pr-bridge-watch: Monitor の起動に失敗 (${String(err)})。自分で ${manual}`)

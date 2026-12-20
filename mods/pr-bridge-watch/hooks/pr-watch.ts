@@ -24,12 +24,13 @@ export function headOfCommand(command: string): string | null {
 }
 
 /**
- * bridge の /watch URL。`ws://127.0.0.1:8799` → `ws://127.0.0.1:8799/watch?repo=…&ref=…`。
- * ref の 40 文字切りは bridge 側がやる (watch.rs) のでここでは切らない
+ * bridge の /watch URL。`ws://127.0.0.1:8799` → `ws://127.0.0.1:8799/watch?repo=…&ref=…&quiet=1`。
+ * ref の 40 文字切りは bridge 側がやる (watch.rs) のでここでは切らない。
+ * quiet=1 で途中経過 (queued ⇄ running) を会話に流さず、失敗と「全部終わった」だけを受ける
  */
 export function watchUrlOf(bridge: string, repo: string, ref: string): string {
   const base = bridge.replace(/\/+$/, '')
-  return `${base}/watch?repo=${encodeURIComponent(repo)}&ref=${encodeURIComponent(ref)}`
+  return `${base}/watch?repo=${encodeURIComponent(repo)}&ref=${encodeURIComponent(ref)}&quiet=1`
 }
 
 /**
