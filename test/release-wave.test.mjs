@@ -2,8 +2,9 @@
 // engine の `$` は使わず、偽の Host (tool の一覧 / 呼び出し / prompt.submit) で回す。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
-  FLIP_REQUESTED, FOLLOW_READS, NO_CONNECTOR, flipArgsOf, flipKeyOf, flipPending, flipPromptOf, flipToolOf, followUp, isFlippable, isPaneOpen, labelOf,
+  FLIP_REQUESTED, NO_CONNECTOR, flipArgsOf, flipKeyOf, flipPending, flipPromptOf, flipToolOf, followUp, isFlippable, isPaneOpen, isReadDue, labelOf,
   loadPending, pendingRowsOf, shortId, stateToolOf,
 } from '../mods/pr-bridge-watch/hooks/release-wave.ts';
 
@@ -83,13 +84,11 @@ test('読み: connector の pending_state を引数なしで呼び、行を返�
   assert.deepEqual(h.calls.call, [{ tool: STATE, input: {} }]);
 });
 
-test('読み: connector が無ければ「繋がっていません」と止める印 (throw しない)', async () => {
+test('読み: connector が無ければ「繋がっていません」(throw しない)', async () => {
   const h = host({ tools: [{ name: 'Bash', mcp: false }] });
-  assert.deepEqual(await loadPending(h), { rows: [], error: NO_CONNECTOR, noConnector: true });
+  assert.deepEqual(await loadPending(h), { rows: [], error: NO_CONNECTOR });
   assert.equal(NO_CONNECTOR, 'ci-dashboard の connector が繋がっていません');
   assert.deepEqual(h.calls.call, []);
-  // connector があれば止める印は付かない
-  assert.equal((await loadPending(host())).noConnector, undefined);
 });
 
 test('読み: 拒否・失敗・一覧が読めないは行なしで理由だけ (止めない)', async () => {
@@ -100,22 +99,26 @@ test('読み: 拒否・失敗・一覧が読めないは行なしで理由だけ
   assert.match((await loadPending(host({ call: () => ({ text: '{"code":"X","error":"y"}' }) }))).error, /X: y/);
 });
 
-test('Flip: 確定の後は flip のツールを repo (と worker_name) で 1 回呼ぶ', async () => {
-  const h = host({ call: () => ({ text: '{"ok":true}' }) });
+/** 一覧の読みはいつも STATE_TEXT、flip だけ引数の応答を返す */
+const flipHost = (onFlip, extra = {}) => host({ ...extra, call: tool => (tool === STATE ? { text: STATE_TEXT } : onFlip()) });
+const READ = { tool: STATE, input: {} };
+
+test('Flip: 確定の後は一覧を 1 回確かめてから、flip のツールを repo (と worker_name) で 1 回呼ぶ', async () => {
+  const h = flipHost(() => ({ text: '{"ok":true}' }));
   const [alc] = pendingRowsOf(STATE_TEXT);
   const r = await flipPending(h, alc);
-  assert.deepEqual(h.calls.call, [{ tool: FLIP, input: { repo: 'yhonda-ohishi-alc/alc-app' } }]);
+  assert.deepEqual(h.calls.call, [READ, { tool: FLIP, input: { repo: 'yhonda-ohishi-alc/alc-app' } }]);
   assert.deepEqual(h.calls.submit, []);
   // 成否は断言しない: 依頼したことだけ言い、結果は次の読み (followUp) で出す
-  assert.deepEqual(r, { msg: `Flip yhonda-ohishi-alc/alc-app v0.0.522: ${FLIP_REQUESTED}`, sent: true });
+  assert.deepEqual(r, { msg: `Flip yhonda-ohishi-alc/alc-app v0.0.522: ${FLIP_REQUESTED}`, sent: true, rows: pendingRowsOf(STATE_TEXT) });
   assert.equal(FLIP_REQUESTED, '切り替えを依頼しました (GitHub Actions で実行)');
 });
 
 test('Flip: 設定で ask にしてあり mod から呼べなければ、モデルに同じ引数で頼む (許可カードで止まる)', async () => {
-  const h = host({ call: () => ({ deny: 'needs approval' }) });
+  const h = flipHost(() => ({ deny: 'needs approval' }));
   const [alc] = pendingRowsOf(STATE_TEXT);
   const r = await flipPending(h, alc);
-  assert.equal(h.calls.call.length, 1);
+  assert.deepEqual(h.calls.call.map(c => c.tool), [STATE, FLIP]);
   assert.deepEqual(h.calls.submit, [flipPromptOf(FLIP, alc)]);
   assert.match(h.calls.submit[0], new RegExp(`${FLIP} を \\{"repo":"yhonda-ohishi-alc/alc-app"\\} で 1 回だけ呼び`));
   assert.match(r.msg, /会話に回しました \(許可カードで確定\)/);
@@ -124,7 +127,7 @@ test('Flip: 設定で ask にしてあり mod から呼べなければ、モデ�
 
 test('Flip: 失敗・connector 無しは結果の 1 行で返し、モデルには頼まない', async () => {
   const [alc] = pendingRowsOf(STATE_TEXT);
-  const failed = host({ call: () => ({ isError: true, text: '{"ok":false,"error":"no pending"}' }) });
+  const failed = flipHost(() => ({ isError: true, text: '{"ok":false,"error":"no pending"}' }));
   const f = await flipPending(failed, alc);
   assert.match(f.msg, /失敗 .*no pending/);
   assert.equal(f.sent, false);
@@ -132,26 +135,56 @@ test('Flip: 失敗・connector 無しは結果の 1 行で返し、モデルに�
   const none = host({ tools: [] });
   assert.deepEqual(await flipPending(none, alc), { msg: `Flip yhonda-ohishi-alc/alc-app v0.0.522: ${NO_CONNECTOR}`, sent: false });
   assert.deepEqual(none.calls.call, []);
-  const thrown = host({ call: () => { throw new Error('aborted'); } });
+  const thrown = flipHost(() => { throw new Error('aborted'); });
   assert.match((await flipPending(thrown, alc)).msg, /失敗 Error: aborted/);
+});
+
+test('Flip: 表示が古く、見ていた version がもう切り替え待ちに無ければ投げずに一覧だけ新しくする', async () => {
+  const [alc, mono] = pendingRowsOf(STATE_TEXT);
+  // 同じ repo に新しい version が上がった後 (flip は version を渡せないので、投げると見ていない版が本番になる)
+  const newer = JSON.stringify({ unified: [{ ...ALC, version_id: 'ffffffffffffffff', tag: 'v0.0.523' }, MONO] });
+  const h = host({ call: () => ({ text: newer }) });
+  const r = await flipPending(h, alc);
+  assert.deepEqual(h.calls.call, [READ]);
+  assert.deepEqual(h.calls.submit, []);
+  assert.equal(r.sent, false);
+  assert.match(r.msg, /変わっていたので送っていません/);
+  assert.deepEqual(r.rows, pendingRowsOf(newer));
+  // 一覧を読めないときも投げない (rows も返さない = 表示中の行を消さない)
+  const down = host({ call: () => ({ isError: true, text: 'boom' }) });
+  const d = await flipPending(down, mono);
+  assert.deepEqual(down.calls.call, [READ]);
+  assert.equal(d.sent, false);
+  assert.equal(d.rows, undefined);
+});
+
+test('読みは頼まれたときだけ: due が無ければ何時になっても読まない', () => {
+  assert.equal(isReadDue(null, Number.MAX_SAFE_INTEGER), false);
+  assert.equal(isReadDue(0, 1), true);
+  assert.equal(isReadDue(1000, 999), false);
+  assert.equal(isReadDue(1000, 1000), true);
+});
+
+test('パネルの 5 秒の tick は due を見てから切り替え待ちを読み、読む前に due を下ろす (定期の読みに戻さない)', () => {
+  const src = readFileSync(new URL('../mods/pr-bridge-watch/hooks/pane.tsx', import.meta.url), 'utf8');
+  assert.equal(src.match(/loadPending\(/g).length, 1);
+  const tick = src.slice(src.indexOf('$.clock.every('), src.indexOf('loadPending('));
+  assert.match(tick, /isReadDue\(/);
+  assert.match(tick, /due: null/);
 });
 
 test('Flip の後: 次の読みで行が消えていれば「消えました」、残っていれば「まだ残っています」', () => {
   const [alc, mono] = pendingRowsOf(STATE_TEXT);
-  const sent = [{ key: flipKeyOf(alc), label: 'yhonda-ohishi-alc/alc-app v0.0.522', reads: 0 }];
-  // 残っている → 追い続ける (reads を 1 増やす)
+  const sent = [{ key: flipKeyOf(alc), label: 'yhonda-ohishi-alc/alc-app v0.0.522' }];
+  // 残っている → 追い続ける
   const still = followUp(sent, [alc, mono]);
-  assert.deepEqual(still.sent, [{ ...sent[0], reads: 1 }]);
+  assert.deepEqual(still.sent, sent);
   assert.match(still.msg, /^yhonda-ohishi-alc\/alc-app v0\.0\.522: まだ切り替え待ちに残っています/);
   // 消えた → 追うのをやめる
   const gone = followUp(still.sent, [mono]);
   assert.deepEqual(gone, { sent: [], msg: 'yhonda-ohishi-alc/alc-app v0.0.522: 切り替え待ちから消えました' });
   // 何も追っていなければ msg は null (直前の表示を残す)
   assert.deepEqual(followUp([], [alc]), { sent: [], msg: null });
-  // FOLLOW_READS 回読んでも残っていたら追うのをやめる (表示は最後の 1 回だけ)
-  const last = followUp([{ ...sent[0], reads: FOLLOW_READS - 1 }], [alc]);
-  assert.deepEqual(last.sent, []);
-  assert.match(last.msg, /まだ切り替え待ちに残っています/);
 });
 
 test('パネルが開いているか: id があり、surface が置いている (待ちの pane は開いていない扱い)', () => {
