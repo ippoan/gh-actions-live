@@ -3,14 +3,12 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Pending, RepoRuns, View, Watched, Wave } from '../state'
 import { ago, dataUriOf, elapsed, isPrCreateCommand, jst, mcpUrlOf, pullRefsOf, repoOfRemoteUrl, sinceOf } from './pr-watch.ts'
-import { flipKeyOf, flipPending, followUp, isFlippable, isPaneOpen, labelOf, loadPending, shortId } from './release-wave.ts'
+import { FOLLOW_MS, flipKeyOf, flipPending, followUp, isFlippable, isPaneOpen, isReadDue, labelOf, loadPending, shortId } from './release-wave.ts'
 
 const DEFAULT_BRIDGE = 'ws://127.0.0.1:8799'
 const PANE = 'actions-pane'
 const TITLE = 'GitHub Actions'
 const POLL_MS = 5000
-/** Release Wave の切り替え待ちは connector 越し (ci-dashboard) なので run より間を空ける: POLL_MS × 6 = 30 秒 (パネルが開いている間だけ) */
-const WAVE_EVERY = 6
 
 const watched = atom({ plugin: 'pr-bridge-watch', key: 'watched' } as const, [] as Watched[], { shape: 'watched-1' })
 const view = atom({ plugin: 'pr-bridge-watch', key: 'view' } as const, { repos: [], fetchedAt: 0, error: '' } as View, {
@@ -18,8 +16,8 @@ const view = atom({ plugin: 'pr-bridge-watch', key: 'view' } as const, { repos: 
 })
 const wave = atom(
   { plugin: 'pr-bridge-watch', key: 'wave' } as const,
-  { rows: [], fetchedAt: 0, error: '', armed: '', busy: '', msg: '', sent: [], stopped: false } as Wave,
-  { shape: 'wave-1' },
+  { rows: [], fetchedAt: 0, error: '', armed: '', busy: '', msg: '', sent: [], due: null } as Wave,
+  { shape: 'wave-2' },
 )
 
 /**
@@ -29,9 +27,9 @@ const wave = atom(
  * パネルは PR を作ったときと `/actions-pane` のときだけ開く
  *
  * 下に Release Wave の「切り替え待ち」を並べ、行ごとに Flip できる (#83)。データは ci-dashboard の connector の
- * release_wave_pending_state を `$.tool.call` で読む (release-wave.ts)。読みはパネルが開いている間だけ 30 秒ごと、
- * connector が無ければそう出して止まる (/actions-pane で再開)。Flip は「Flip → 確定」の 2 段で確認を 1 回挟み、
- * 成否は断言せず次の読みで行が消えたかで出す
+ * release_wave_pending_state を `$.tool.call` で読む (release-wave.ts)。**定期的には読まない**: 「更新」を押したとき、
+ * /actions-pane で開いたとき、Flip の直前と 90 秒後に 1 回ずつ。頼まれた読みは `wave.due` に時刻を置き、5 秒の tick が 1 回だけ拾う。
+ * PR を作って自動で開いたときは読まない。Flip は「Flip → 確定」の 2 段で確認を 1 回挟み、成否は断言せず次の読みで行が消えたかで出す
  */
 export const register: Register = (on, options) => {
   const bridge = typeof options.bridgeUrl === 'string' && options.bridgeUrl !== '' ? options.bridgeUrl : DEFAULT_BRIDGE
@@ -39,26 +37,27 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'actions-pane', description: 'GitHub Actions のパネルを開く (引数に owner/repo で追加)' })
-    // 前の読みから何 tick 経ったか。最初と、パネルを開き直した直後の tick で読めるよう WAVE_EVERY から始める
-    let sinceWave = WAVE_EVERY
     $.clock.every(POLL_MS, async () => {
-      sinceWave++
-      const open = await $.ui.panes().then(
-        panes => isPaneOpen(panes, PANE),
-        () => false,
-      )
-      if (!open) sinceWave = WAVE_EVERY
-      else if (sinceWave >= WAVE_EVERY && !(await read($, wave)).stopped) {
-        sinceWave = 0
-        const { rows, error, noConnector } = await loadPending({
+      // 頼まれた読み (due) があるときだけ ci-dashboard に 1 回聞く。閉じている間は持ち越し、開いたら 1 回読む
+      if (
+        isReadDue((await read($, wave)).due, await $.clock.now()) &&
+        (await $.ui.panes().then(
+          panes => isPaneOpen(panes, PANE),
+          () => false,
+        ))
+      ) {
+        // 読む前に下ろす (読みが 5 秒を超えても次の tick が重ねて読まない)
+        await update($, wave, w => ({ ...w, due: null }))
+        const { rows, error } = await loadPending({
           list: () => $.tool.list(),
           call: (tool, input) => $.tool.call({ tool, ...input } as Parameters<typeof $.tool.call>[0]),
           submit: text => $.prompt.submit({ text }),
         })
         const at = await $.clock.now()
         await update($, wave, w => {
+          if (error !== '') return { ...w, error }
           const f = followUp(w.sent, rows)
-          return { ...w, rows, error, fetchedAt: at, stopped: noConnector === true, sent: f.sent, msg: f.msg ?? w.msg }
+          return { ...w, rows, error, fetchedAt: at, sent: f.sent, msg: f.msg ?? w.msg }
         })
       }
       const list = await read($, watched)
@@ -125,7 +124,7 @@ export const register: Register = (on, options) => {
     const flip = async (p: Pending) => {
       const key = flipKeyOf(p)
       await update($, wave, x => ({ ...x, armed: '', busy: key, msg: `Flip ${labelOf(p)} ${p.tag ?? ''} を送信中…` }))
-      const { msg, sent } = await flipPending(
+      const { msg, sent, rows } = await flipPending(
         {
           list: () => $.tool.list(),
           call: (tool, input) => $.tool.call({ tool, ...input } as Parameters<typeof $.tool.call>[0]),
@@ -134,20 +133,32 @@ export const register: Register = (on, options) => {
         p,
       )
       const label = `${labelOf(p)} ${p.tag ?? ''}`
+      const at = await $.clock.now()
       await update($, wave, x => ({
         ...x,
+        ...(rows ? { rows, error: '', fetchedAt: at } : {}),
         busy: '',
         msg,
-        sent: sent ? [...x.sent.filter(s => s.key !== key), { key, label, reads: 0 }] : x.sent,
+        sent: sent ? [...x.sent.filter(s => s.key !== key), { key, label }] : x.sent,
+        due: sent ? at + FOLLOW_MS : x.due,
       }))
     }
     const waveRows = (
       <Box flexDirection="column" marginTop={1}>
         <Text bold>
-          Release Wave 切り替え待ち <Text dimColor>{w.fetchedAt ? `${w.rows.length} 件 · 更新 ${jst(w.fetchedAt)}` : '読み込み中…'}</Text>
+          Release Wave 切り替え待ち <Text dimColor>{w.fetchedAt ? `${w.rows.length} 件 · ${jst(w.fetchedAt)} 時点` : 'まだ読んでいない'}</Text>
         </Text>
+        <Box flexDirection="row">
+          <Text>{'   '}</Text>
+          {w.due === 0 ? (
+            <Text dimColor>読み込み中…</Text>
+          ) : (
+            <Button key="wave-refresh" onPress={() => void update($, wave, x => ({ ...x, due: 0 }))}>
+              更新
+            </Button>
+          )}
+        </Box>
         {w.error !== '' && <Text color="red">{w.error}</Text>}
-        {w.stopped && <Text dimColor>{'   '}読みを止めた (connector を繋いだら /actions-pane で再開)</Text>}
         {w.msg !== '' && <Text dimColor wrap="truncate-end">{w.msg}</Text>}
         {w.fetchedAt !== 0 && w.error === '' && w.rows.length === 0 && <Text dimColor>切り替え待ちは無い</Text>}
         {w.rows.map(p => {
@@ -245,8 +256,8 @@ async function openPane($: EngineInterface, arg: string): Promise<{ text: string
     const add = repo
     await update($, watched, list => [...list.filter(w => w.repo !== add), { repo: add, since }])
   }
-  // connector が無くて止めた読みを再開する (connector を繋ぎ直した後に打つ)
-  await update($, wave, w => ({ ...w, stopped: false }))
+  // 人が開いたので切り替え待ちを 1 回だけ読む (次の tick が拾う)
+  await update($, wave, w => ({ ...w, due: 0 }))
   await $.ui.open({ id: PANE, title: TITLE })
   if (repo) return { text: `${repo} をパネルに足した` }
   return { text: 'パネルを開いた (/actions-pane owner/repo で足せる)' }

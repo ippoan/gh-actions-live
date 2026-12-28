@@ -24,11 +24,11 @@ export type Pending = {
   rollback_tag: string | null
   rollback_to: string | null
 }
-/** Flip を投げて、次の読みで行が消えたかを見ている行 (reads = 投げてから読んだ回数) */
-export type Sent = { key: string; label: string; reads: number }
+/** Flip を投げて、次の読みで行が消えたかを見る行 */
+export type Sent = { key: string; label: string }
 /**
  * armed = 確定待ちの行の key、busy = 送信中の行の key、msg = 直近の Flip とその後の結果、
- * sent = 結果を追っている行、stopped = connector が無く読みを止めた (/actions-pane で再開)
+ * sent = 結果を追っている行、due = 次に 1 回だけ読む時刻 (epoch ms)。null なら読まない (定期の読みは無い)
  */
 export type Wave = {
   rows: Pending[]
@@ -38,7 +38,7 @@ export type Wave = {
   busy: string
   msg: string
   sent: Sent[]
-  stopped: boolean
+  due: number | null
 }
 
 declare module 'claude-code' {

@@ -321,14 +321,19 @@ task ID (Monitor の結果) が取れないとき・PR の branch が local に�
 データは bridge の `POST /mcp` に `resources/read` (`gh-actions-live://dashboard?repo=…&since=…`) を投げて読む
 (GitHub の API は叩かない)。見た目と `ago` / `elapsed` は `bridge/widget/dashboard.html` と揃える。
 
-run の下に **Release Wave の切り替え待ち (pending flip)** を、パネルが開いている間だけ 30 秒ごとに並べ、行ごとに Flip できる (#83、`hooks/release-wave.ts`)。
+run の下に **Release Wave の切り替え待ち (pending flip)** を並べ、行ごとに Flip できる (#83、`hooks/release-wave.ts`)。
+**ci-dashboard を定期的に読まない。** 読むのは「更新」を押したとき、`/actions-pane` (右クリックメニュー) で開いたとき、Flip の直前と 90 秒後の 1 回ずつだけ。
+PR を作って自動で開いたときも読まない。見出しに「N 件 · HH:MM 時点」と出る。`release_wave_pending_state` は 1 回で KV の list を何度も使い、
+30 秒ごとに読んでいた 0.1.10 までは、開きっぱなしのパネル 1 枚で 1 時間 120 回になった。
+増減は ci-dashboard が MCP events の `release.pending_flip` で知らせるが、claude.ai の connector には events が届かないので、パネルは押したときに読む形にしている。
 データと Flip の口は ci-dashboard の /release-wave と同じ (`release_wave_pending_state` の `unified` / `release_wave_pending_flip`)。
 ci-dashboard の `/mcp` は OAuth の bearer、HTTP は CF Access の内側なので、mod は token を持たず、**セッションに繋がっている
 ci-dashboard の connector のツールを `$.tool.call` で呼ぶ** (`$.tool.list()` から `…__release_wave_pending_state` を名前の末尾で探す。
-connector が無ければ「ci-dashboard の connector が繋がっていません」と出して読みを止める。繋いだら `/actions-pane` で再開)。Flip は「Flip → 確定」の 2 段で確認を 1 回挟む (tag の無い version は押させない)。
+connector が無ければ「ci-dashboard の connector が繋がっていません」と出す。繋いだら「更新」)。Flip は「Flip → 確定」の 2 段で確認を 1 回挟む (tag の無い version は押させない)。
+表示は古いことがあり、flip は version を渡せないので、投げる直前に読み直し、見ていた version が残っているときだけ投げる。
 settings の `permissions.ask` に `…__release_wave_pending_flip` があると mod からは呼べない (`$.tool.call` は ask を deny で返す) ので、
 その引数でモデルに呼ばせる一文を `$.prompt.submit` で送り、セッションの許可カードで止まる (ユーザーが付けた ask を素通りさせない)。
-投げた後は「切り替えを依頼しました (GitHub Actions で実行)」とだけ出し、成否は断言しない: 次の読みで行が消えたか (`followUp`) を出す。
+投げた後は「切り替えを依頼しました (GitHub Actions で実行)」とだけ出し、成否は断言しない: 90 秒後の読みで行が消えたか (`followUp`) を出す。まだ残っていれば、run が終わってから「更新」を押す。
 installed plugin は起動中のセッションでは読み直されない (更新は新しいセッションから効く)。
 
 導入 (Claude Code 2.1.260 以上。function hooks は既定 off):
