@@ -10,6 +10,7 @@ import {
   isLiveWorkRefusal,
   isPrCreateCommand,
   isSelfArchive,
+  isSettled,
   isStopRequest,
   isTaskGone,
   pullRefsOf,
@@ -23,8 +24,7 @@ const DEFAULT_BRIDGE = 'ws://127.0.0.1:8799'
 /** 停止要求を送ってから archive をやり直すまでの待ち */
 export const STOP_REQUEST_WAIT_MS = 3000
 
-/** gitDir: branch の実在を突合する git の共通ディレクトリ。取れなければ null (突合では止めない) */
-type Watch = { pr: string; ref: string; gitDir: string | null; taskId: string | null }
+type Watch = { pr: string; taskId: string | null }
 
 /** engine の口。`$` は変数に持てない (plugin validate が拒否する) ので閉包で持つ */
 type Host = {
@@ -43,7 +43,7 @@ function hostOf($: EngineInterface): Host {
 
 /**
  * PR を作る Bash (`gh pr create` / pr-push.sh) を包み、成功して PR の URL が出たら
- * その branch の CI を gh-actions-bridge の `ws /watch?repo=…&ref=…` に Monitor で繋ぐ。
+ * その PR の run (branch の CI → マージ後の main → タグの配信) を gh-actions-bridge の `ws /watch?repo=…&ref=…&pr=…` に Monitor で繋ぐ。
  *
  * bridge は systemd --user の常駐 1 本 (CLAUDE.md)。ここでは起動も kill もしない。
  * 繋げなかったとき (bridge が落ちている / Monitor が拒否された) は、model への context に
@@ -52,17 +52,20 @@ function hostOf($: EngineInterface): Host {
  * Claude desktop (Code タブ) では引数つきで model に張らせる — desktop の app が起こしてくれるのは
  * Auto-fix オンの PR の失敗だけで、CI の成功・merge は届かない。model が張った ws の Monitor は通る
  *
- * `ref` の /watch は bridge が閉じず、persistent な Monitor は `archive_session` を
+ * **要るあいだは model の TaskStop を断る。** 見張りを止めて自前の待ちに替え、マージもタグも届かなくなることが
+ * 繰り返されたため、文書の注意ではなくここで防ぐ。要るかは {@link isSettled} (PR が開いている / マージから 1 時間以内)
+ *
+ * この /watch は bridge が閉じず、persistent な Monitor は `archive_session` を
  * 「still has live work」で断らせる。止めどきは次の 3 つ:
- * - Actions の通知 (task-notification) が来るたびに全部の見張りを突合し、local の branch が
- *   消えていたら TaskStop (PR は親が作る → 子の archive + worktree-janitor で branch が消える → 親の見張りが止まる)
+ * - Actions の通知 (task-notification) が来るたびに全部の見張りの PR を見て、要らなくなっていたら TaskStop
+ *   (local の branch が消えたかでは決めない。マージ直後の掃除で消え、タグと配信が届かなくなる)
  * - このセッション自身を archive する直前に全部止める
  * - 他のセッションの archive が live work で断られたら、相手へ停止要求を send_message して 1 回やり直す。
  *   受けた側は session.receive / prompt.submit で要求を飲み込み (turn を起こさない)、全部止める
  */
 export const register: Register = (on, options) => {
   const bridge = typeof options.bridgeUrl === 'string' && options.bridgeUrl !== '' ? options.bridgeUrl : DEFAULT_BRIDGE
-  // repo#ref → 見張り。同じセッションで同じ branch を二重に見張らない (pr-push.sh の再実行・PR の作り直し)
+  // repo#番号 → 見張り。同じセッションで同じ PR を二重に見張らない (pr-push.sh の再実行)
   const watches = new Map<string, Watch>()
   let reconciling = false
 
@@ -95,14 +98,13 @@ export const register: Register = (on, options) => {
 
   const stopAll = (host: Host, why: string) => Promise.all([...watches.keys()].map(key => stopWatch(host, key, why)))
 
-  /** 全部の見張りを local の branch と突合し、消えた branch の Monitor を止める */
+  /** 全部の見張りの PR を見て、もう要らない Monitor を止める。読めなければ止めない */
   const reconcile = async (host: Host) => {
     if (reconciling) return
     reconciling = true
     try {
       for (const [key, w] of [...watches]) {
-        if (w.gitDir === null) continue
-        if ((await branchExists(host, w.gitDir, w.ref)) === false) await stopWatch(host, key, `の branch ${w.ref} が local に無い`)
+        if ((await prSettled(host, w.pr)) === true) await stopWatch(host, key, 'は配信まで終わったか閉じられた')
       }
     } finally {
       reconciling = false
@@ -158,6 +160,18 @@ export const register: Register = (on, options) => {
     }
   })
 
+  on('tool.call', { tool: 'TaskStop' }, async ($, e, next) => {
+    const w = [...watches.values()].find(x => x.taskId !== null && x.taskId === e.task_id)
+    // 読めない (null) ときは断らない — 止められない Monitor を残さない
+    if (w === undefined || (await prSettled(hostOf($), w.pr)) !== false) return next(e)
+    return {
+      deny:
+        `pr-bridge-watch: ${w.pr} の見張りは止めない。マージ・タグ・配信の完了はこの見張りだけが知らせる。` +
+        '知らせは失敗と「実行中の run が無くなった」だけなので、このまま通知を待つ (sleep や gh run watch の待ちに替えない)。' +
+        'PR を閉じるかマージから 1 時間たてば止められ、archive のときは自動で止まる',
+    }
+  })
+
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     if (!isPrCreateCommand(e.command)) return next(e)
 
@@ -180,12 +194,12 @@ export const register: Register = (on, options) => {
         notes.push(`pr-bridge-watch: ${pr.url} の branch が分からず bridge に繋いでいない`)
         continue
       }
-      const key = `${pr.repo}#${ref}`
+      const key = `${pr.repo}#${pr.number}`
       if (watches.has(key)) continue
       hints.push(dashboardHintOf(pr.repo, Date.now()))
 
-      const url = watchUrlOf(bridge, pr.repo, ref)
-      const description = `${pr.repo} PR #${pr.number} CI [${ref}]`
+      const url = watchUrlOf(bridge, pr.repo, ref, pr.number)
+      const description = `${pr.repo} PR #${pr.number} CI〜配信 [${ref}]`
       const manual = `Monitor({ ws: { url: "${url}" }, description: "${description}", ${lifetimeArgs} })`
       // desktop の model は自分で張った ws の Monitor なら通る (2026-10-17 実測)。app は CI の成功・merge を知らせないので張らせる
       const noVerdict = () =>
@@ -211,17 +225,14 @@ export const register: Register = (on, options) => {
         }
         const id = (started.result as { taskId?: unknown } | undefined)?.taskId
         const taskId = typeof id === 'string' ? id : null
-        const gitDir = await gitDirWithBranch(host, ref)
-        watches.set(key, { pr: pr.url, ref, gitDir, taskId })
+        watches.set(key, { pr: pr.url, taskId })
         const stops =
           taskId === null
             ? '。task ID が取れず自動では止められない — 要らなくなったら TaskStop すること (残すと archive_session が畳めない)。'
-            : gitDir === null
-              ? ` (task ${taskId})。local に branch ${ref} が見つからず突合では止まらない — 要らなくなったら TaskStop すること (archive 時は自動で止める)。`
-              : ` (task ${taskId})。local の branch が消えたら次の Actions 通知で、archive のときはその前に自動で止める。`
+            : ` (task ${taskId})。**TaskStop しない** (要らなくなったら次の Actions 通知で、archive のときはその前に自動で止まる)。`
         notes.push(
-          `pr-bridge-watch: ${pr.url} の CI を bridge の /watch (repo=${pr.repo} ref=${ref}) に Monitor で繋いだ${stops}` +
-            '知らせは失敗したときと、実行中の run が無くなったときだけ。gh run list で polling しない。通知が来なければ拡張の watch 対象 repos (get-config) を確認',
+          `pr-bridge-watch: ${pr.url} の CI からマージ後の main・タグの配信までを bridge の /watch (repo=${pr.repo} ref=${ref} pr=${pr.number}) に Monitor で繋いだ${stops}` +
+            '知らせは失敗したときと、実行中の run が無くなったときだけ (PR の CI の後と、マージ後の配信の後に来る。[ref] で見分ける)。来たら次の作業を進める。gh run list / gh run watch で別に待たない。通知が来なければ拡張の watch 対象 repos (get-config) を確認',
         )
       } catch (err) {
         notes.push(isAutoModeNoVerdict(String(err)) ? noVerdict() : `pr-bridge-watch: Monitor の起動に失敗 (${String(err)})。自分で ${manual}`)
@@ -243,25 +254,11 @@ async function headRefOf(host: Host, url: string): Promise<string | null> {
   }
 }
 
-/** セッションの cwd の git 共通ディレクトリ (worktree でも main clone の .git)。そこに branch が在るときだけ返す */
-async function gitDirWithBranch(host: Host, ref: string): Promise<string | null> {
+/** この PR の見張りがもう要らないか。gh を走らせられない・読めないときは null */
+async function prSettled(host: Host, url: string): Promise<boolean | null> {
   try {
-    const r = await host.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs: 15000 })
-    const gitDir = r.stdout.trim()
-    if (r.exitCode !== 0 || gitDir === '') return null
-    return (await branchExists(host, gitDir, ref)) === true ? gitDir : null
-  } catch {
-    return null
-  }
-}
-
-/** true: 在る / false: 無い (branch か git dir ごと消えた) / null: git を走らせられなかった (止めない) */
-async function branchExists(host: Host, gitDir: string, ref: string): Promise<boolean | null> {
-  try {
-    const r = await host.run(['git', `--git-dir=${gitDir}`, 'show-ref', '--verify', '--quiet', `refs/heads/${ref}`], {
-      timeoutMs: 15000,
-    })
-    return r.exitCode === 0
+    const r = await host.run(['gh', 'pr', 'view', url, '--json', 'state,mergedAt'], { timeoutMs: 15000 })
+    return r.exitCode === 0 ? isSettled(r.stdout, Date.now()) : null
   } catch {
     return null
   }

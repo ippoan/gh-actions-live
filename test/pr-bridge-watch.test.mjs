@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  ago, archiveTargetOf, dashboardHintOf, dataUriOf, elapsed, jst, mcpUrlOf, sinceOf, headOfCommand, isAutoModeNoVerdict, isDesktopEntrypoint, isLiveWorkRefusal, isPrCreateCommand, isSelfArchive, isStopRequest, isTaskGone,
+  ago, archiveTargetOf, dashboardHintOf, dataUriOf, elapsed, jst, mcpUrlOf, sinceOf, headOfCommand, isAutoModeNoVerdict, isDesktopEntrypoint, isLiveWorkRefusal, isPrCreateCommand, isSelfArchive, isSettled, isStopRequest, isTaskGone,
   pullRefsOf, repoOfRemoteUrl, statusUrlOf, STOP_REQUEST, watchUrlOf,
 } from '../mods/pr-bridge-watch/hooks/pr-watch.ts';
 import { register, STOP_REQUEST_WAIT_MS } from '../mods/pr-bridge-watch/hooks/register.ts';
@@ -51,7 +51,7 @@ test('archive の判定 (自分 / 他のセッション / live work の拒否) �
 });
 
 test('/watch と状態の URL', () => {
-  assert.equal(watchUrlOf('ws://127.0.0.1:8799/', 'o/r', 'claude/x-1'), 'ws://127.0.0.1:8799/watch?repo=o%2Fr&ref=claude%2Fx-1&quiet=1');
+  assert.equal(watchUrlOf('ws://127.0.0.1:8799/', 'o/r', 'claude/x-1', 7), 'ws://127.0.0.1:8799/watch?repo=o%2Fr&ref=claude%2Fx-1&pr=7&quiet=1');
   assert.equal(statusUrlOf('ws://127.0.0.1:8799'), 'http://127.0.0.1:8799/');
   assert.equal(statusUrlOf('wss://b.example/'), 'https://b.example/');
 });
@@ -73,9 +73,9 @@ test('auto mode の無判定と desktop の判定', () => {
   assert.equal(isDesktopEntrypoint(undefined), false);
 });
 
-// register を偽の engine で回す。entrypoint は CLAUDE_CODE_ENTRYPOINT の値 ('throw' なら env が読めない)。branches は local に在る branch 名の集合 (git show-ref の代わり)
+// register を偽の engine で回す。entrypoint は CLAUDE_CODE_ENTRYPOINT の値 ('throw' なら env が読めない)。pr は gh pr view --json state,mergedAt の答え (null なら gh が失敗)
 function harness({
-  options = {}, entrypoint = 'cli', bridgeOk = true, headRef = 'feat-a', branches = ['feat-a'], gitDir = '/repo/.git',
+  options = {}, entrypoint = 'cli', bridgeOk = true, headRef = 'feat-a', pr = { state: 'OPEN', mergedAt: null },
   monitor = () => ({ result: { taskId: 't1' }, text: 'started' }),
   taskStop = () => ({ result: {}, text: 'stopped' }),
   archive = () => ({ result: {}, text: 'archived' }),
@@ -83,17 +83,16 @@ function harness({
 } = {}) {
   const hooks = {};
   register((event, matcher, h) => {
-    if (event === 'tool.call' && typeof matcher === 'object') { assert.deepEqual(matcher, { tool: 'Bash' }); hooks.bash = h; }
+    if (event === 'tool.call' && typeof matcher === 'object') hooks[matcher.tool] = h;
     else hooks[event] = matcher;
   }, options);
   const calls = { monitor: [], fetch: [], run: [], stop: [], log: [], archive: [], send: [], sleep: [], env: [] };
-  const local = new Set(branches);
+  const state = { pr };
   const $ = {
     process: { run: async (argv) => {
       calls.run.push(argv);
+      if (argv.includes('state,mergedAt')) return state.pr === null ? { exitCode: 1, stdout: '', stderr: 'x' } : { exitCode: 0, stdout: JSON.stringify(state.pr), stderr: '' };
       if (argv[0] === 'gh') return headRef === null ? { exitCode: 1, stdout: '', stderr: 'x' } : { exitCode: 0, stdout: `${headRef}\n`, stderr: '' };
-      if (argv.includes('--git-common-dir')) return gitDir === null ? { exitCode: 128, stdout: '', stderr: 'not a git repository' } : { exitCode: 0, stdout: `${gitDir}\n`, stderr: '' };
-      if (argv.includes('show-ref')) return { exitCode: local.has(argv.at(-1).replace('refs/heads/', '')) ? 0 : 1, stdout: '', stderr: '' };
       throw new Error(`unexpected ${argv}`);
     } },
     env: { get: async (name) => { calls.env.push(name); if (entrypoint === 'throw') throw new Error('no env'); return entrypoint; } },
@@ -107,7 +106,8 @@ function harness({
     clock: { sleep: async (ms) => { calls.sleep.push(ms); } },
     ui: { log: (text) => calls.log.push(text) },
   };
-  const run = (command, out) => hooks.bash($, { tool: 'Bash', tool_use_id: 'u1', command }, async () => out);
+  const run = (command, out) => hooks.Bash($, { tool: 'Bash', tool_use_id: 'u1', command }, async () => out);
+  const stopCall = (task_id) => hooks.TaskStop($, { tool: 'TaskStop', tool_use_id: 'u3', task_id }, async () => ({ result: {}, text: 'stopped' }));
   const archiveCall = (session_id, first = { result: {}, text: 'archived' }) =>
     hooks['tool.call']($, { tool: ARCHIVE, tool_use_id: 'u2', session_id, reason: 'PR merged' }, Object.assign(async () => first, { signal: undefined }));
   const prompt = (text, kind = 'task-notification') =>
@@ -115,7 +115,7 @@ function harness({
   const notify = () => prompt('o/r CI #1: queued → completed successfully [feat-a]');
   const receive = (text) => hooks['session.receive']($, { text, origin: { kind: 'peer-send-message' } }, async (e) => ({ text: e.text }));
   const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
-  return { run, archiveCall, prompt, notify, receive, settle, calls, local };
+  return { run, archiveCall, prompt, notify, receive, settle, calls, state, stopCall };
 }
 
 const PR_OUT = { result: {}, text: 'https://github.com/ippoan/gh-actions-live/pull/46' };
@@ -124,11 +124,11 @@ test('PR 作成に成功したら branch の /watch に Monitor を張り、cont
   const { run, calls } = harness();
   const r = await run('gh pr create --fill', PR_OUT);
   assert.equal(calls.monitor.length, 1);
-  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1' });
+  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&pr=46&quiet=1' });
   assert.equal(calls.monitor[0].tool, 'Monitor');
   assert.equal(calls.monitor[0].persistent, true);
   assert.equal(r.text, PR_OUT.text);
-  assert.match(r.context.join('\n'), /Monitor で繋いだ \(task t1\)。local の branch が消えたら次の Actions 通知で/);
+  assert.match(r.context.join('\n'), /Monitor で繋いだ \(task t1\)。\*\*TaskStop しない\*\*/);
   assert.match(r.context.join('\n'), /actions_dashboard を \{ repo: "ippoan\/gh-actions-live", since: "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" \}/);
 });
 
@@ -240,7 +240,7 @@ test('bridge が落ちていたら Monitor を張らず、自分で張る引数�
     const r = await run('gh pr create --fill', PR_OUT);
     assert.equal(calls.monitor.length, 0);
     assert.match(r.context[0], /bridge .* に届かない/);
-    assert.match(r.context[0], /Monitor\(\{ ws: \{ url: "ws:\/\/127\.0\.0\.1:8799\/watch\?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1" \}/);
+    assert.match(r.context[0], /Monitor\(\{ ws: \{ url: "ws:\/\/127\.0\.0\.1:8799\/watch\?repo=ippoan%2Fgh-actions-live&ref=feat-a&pr=46&quiet=1" \}/);
   }
 });
 
@@ -268,14 +268,14 @@ test('auto mode の分類器が無判定で断ったら、自分で張れとは�
 test('無判定以外の拒否 (利用者が断った等) は従来どおり、自分で張る引数を返す', async () => {
   const { run } = harness({ monitor: () => ({ isError: true, text: "The user doesn't want to proceed with this tool use." }) });
   const r = await run('gh pr create --fill', PR_OUT);
-  assert.equal(r.context[0], 'pr-bridge-watch: Monitor を張れなかった (The user doesn\'t want to proceed with this tool use.)。自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1" }, description: "ippoan/gh-actions-live PR #46 CI [feat-a]", persistent: true, timeout_ms: 3600000 })');
+  assert.equal(r.context[0], 'pr-bridge-watch: Monitor を張れなかった (The user doesn\'t want to proceed with this tool use.)。自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&pr=46&quiet=1" }, description: "ippoan/gh-actions-live PR #46 CI〜配信 [feat-a]", persistent: true, timeout_ms: 3600000 })');
 });
 
 test('Claude desktop でも bridge の /watch に Monitor を張る (app は CI の成功・merge を知らせない)', async () => {
   const { run, calls } = harness({ entrypoint: 'claude-desktop' });
   const r = await run('gh pr create --fill', PR_OUT);
   assert.equal(calls.monitor.length, 1);
-  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1' });
+  assert.deepEqual(calls.monitor[0].ws, { url: 'ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&pr=46&quiet=1' });
   assert.equal(calls.monitor[0].persistent, undefined);
   assert.equal(calls.monitor[0].timeout_ms, 1800000);
   assert.match(r.context[0], /Monitor で繋いだ \(task t1\)/);
@@ -286,7 +286,7 @@ test('desktop で auto mode の分類器が無判定で断ったら、引数つ�
     const { run, calls } = harness({ entrypoint: 'claude-desktop', monitor });
     const r = await run('gh pr create --fill', PR_OUT);
     assert.equal(calls.monitor.length, 1);
-    assert.deepEqual(r.context.filter(c => !c.includes("actions_dashboard")), ['pr-bridge-watch: auto mode では hook から Monitor を張れない (分類器が判定を返さない)。https://github.com/ippoan/gh-actions-live/pull/46 の CI を見届けるため自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&quiet=1" }, description: "ippoan/gh-actions-live PR #46 CI [feat-a]", timeout_ms: 1800000 })']);
+    assert.deepEqual(r.context.filter(c => !c.includes("actions_dashboard")), ['pr-bridge-watch: auto mode では hook から Monitor を張れない (分類器が判定を返さない)。https://github.com/ippoan/gh-actions-live/pull/46 の CI を見届けるため自分で Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan%2Fgh-actions-live&ref=feat-a&pr=46&quiet=1" }, description: "ippoan/gh-actions-live PR #46 CI〜配信 [feat-a]", timeout_ms: 1800000 })']);
     assert.doesNotMatch(r.context[0], /gave no verdict|Issue the action again|\n/);
   }
 });
@@ -307,9 +307,9 @@ test('env が読めなければ無判定は CLI 扱い (自分で張れとは言
 });
 
 test('gh pr view が失敗したら command の --head に落ち、それも無ければ繋がない', async () => {
-  const a = harness({ headRef: null, branches: ['feat-z'] });
+  const a = harness({ headRef: null });
   await a.run('gh pr create --head feat-z', PR_OUT);
-  assert.match(a.calls.monitor[0].ws.url, /ref=feat-z&quiet=1$/);
+  assert.match(a.calls.monitor[0].ws.url, /ref=feat-z&pr=46&quiet=1$/);
   const b = harness({ headRef: null });
   const r = await b.run('gh pr create --fill', PR_OUT);
   assert.equal(b.calls.monitor.length, 0);
@@ -323,55 +323,68 @@ test('options.bridgeUrl で bridge を差し替えられる', async () => {
   assert.match(calls.monitor[0].ws.url, /^ws:\/\/100\.64\.0\.1:8799\/watch\?/);
 });
 
-test('Actions 通知のたびに突合し、local の branch が残っている間は止めず、消えたら止める', async () => {
-  const { run, notify, settle, calls, local } = harness();
+const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+
+test('見張りが要るか: 開いている間とマージから 1 時間は要る。閉じた・時間が過ぎたら要らない。読めなければ null', () => {
+  const now = Date.parse('2026-12-29T07:00:00Z');
+  const at = (state, mergedAt = null) => isSettled(JSON.stringify({ state, mergedAt }), now);
+  assert.equal(at('OPEN'), false);
+  assert.equal(at('MERGED', '2026-12-29T06:01:00Z'), false);
+  assert.equal(at('MERGED', '2026-12-29T05:59:00Z'), true);
+  assert.equal(at('CLOSED'), true);
+  assert.equal(at('MERGED'), null);
+  assert.equal(at('MERGED', 'x'), null);
+  assert.equal(isSettled('not json', now), null);
+});
+
+test('要るあいだは model の TaskStop を断る (開いている / マージ直後)。ほかの task は通す', async () => {
+  for (const pr of [{ state: 'OPEN', mergedAt: null }, { state: 'MERGED', mergedAt: minutesAgo(5) }]) {
+    const { run, stopCall } = harness({ pr });
+    await run('gh pr create --fill', PR_OUT);
+    assert.match((await stopCall('t1')).deny, /pull\/46 の見張りは止めない/);
+    assert.equal((await stopCall('other')).text, 'stopped');
+  }
+});
+
+test('要らなくなった・gh が読めないときは TaskStop を通す', async () => {
+  for (const pr of [{ state: 'CLOSED', mergedAt: null }, { state: 'MERGED', mergedAt: minutesAgo(61) }, null]) {
+    const { run, stopCall } = harness({ pr });
+    await run('gh pr create --fill', PR_OUT);
+    assert.equal((await stopCall('t1')).text, 'stopped');
+  }
+});
+
+test('Actions 通知のたびに PR を見て、要るあいだは止めず、要らなくなったら 1 回止める', async () => {
+  const { run, notify, settle, calls, state } = harness();
   await run('gh pr create --fill', PR_OUT);
-  const r = await notify();
-  assert.equal(r.text, 'o/r CI #1: queued → completed successfully [feat-a]');
-  await settle();
-  assert.deepEqual(calls.stop, []);
-  local.delete('feat-a');
+  for (const pr of [{ state: 'OPEN', mergedAt: null }, { state: 'MERGED', mergedAt: minutesAgo(5) }, null]) {
+    state.pr = pr;
+    const r = await notify();
+    assert.equal(r.text, 'o/r CI #1: queued → completed successfully [feat-a]');
+    await settle();
+    assert.deepEqual(calls.stop, []);
+  }
+  state.pr = { state: 'MERGED', mergedAt: minutesAgo(61) };
   await notify();
   await settle();
   assert.deepEqual(calls.stop, ['t1']);
-  assert.match(calls.log[0], /pull\/46 の branch feat-a が local に無い → Monitor \(task t1\) を止めた/);
+  assert.match(calls.log[0], /pull\/46 は配信まで終わったか閉じられた → Monitor \(task t1\) を止めた/);
   await notify();
   await settle();
   assert.deepEqual(calls.stop, ['t1']);
 });
 
-test('突合は task-notification のときだけ・見張りがあるときだけ git を叩く', async () => {
+test('PR を見るのは task-notification のときだけ・見張りがあるときだけ', async () => {
   const idle = harness();
   await idle.notify();
   await idle.settle();
   assert.equal(idle.calls.run.length, 0);
 
-  const { run, prompt, settle, calls, local } = harness();
+  const { run, prompt, settle, calls } = harness({ pr: { state: 'CLOSED', mergedAt: null } });
   await run('gh pr create --fill', PR_OUT);
-  local.delete('feat-a');
   await prompt('ユーザーの入力', 'composer');
   await settle();
   assert.deepEqual(calls.stop, []);
-});
-
-test('local に branch が無い PR (別 clone で作った等) は突合で止めず、そう書く', async () => {
-  const { run, notify, settle, calls } = harness({ branches: [] });
-  const r = await run('gh pr create --fill', PR_OUT);
-  assert.match(r.context[0], /local に branch feat-a が見つからず突合では止まらない/);
-  await notify();
-  await settle();
-  assert.deepEqual(calls.stop, []);
-});
-
-test('止めた branch に PR を作り直したら、また張る', async () => {
-  const { run, notify, settle, calls, local } = harness();
-  await run('gh pr create --fill', PR_OUT);
-  local.delete('feat-a');
-  await notify();
-  await settle();
-  local.add('feat-a');
-  await run('gh pr create --fill', PR_OUT);
-  assert.equal(calls.monitor.length, 2);
 });
 
 test('自分自身の archive の前に全部の Monitor を止め、archive はそのまま通す', async () => {

@@ -82,7 +82,8 @@ Chrome 拡張 (`extension/`。Linux の headless Chromium = `linux-browser/` が
   `hooks.json` の `modules` は 1 plugin に 1 つだけ (2 つ目は validate が拒否) → 入口は `hooks/index.ts` で、`register.ts` と `pane.tsx` を束ねる。
   `$` は変数に代入できない (`plugin validate` が拒否。module が読まれない)。`$.clock.every(…)` 等は閉包 (`Host`) にして渡す。
   persistent な Monitor を残すと `archive_session` が「live work」で畳めない → 止めどきは
-  Actions 通知ごとの local branch 突合 / self-archive の直前 / 他セッションの archive 拒否時の停止要求 (`[pr-bridge-watch:stop]`)
+  Actions 通知ごとの PR の状態 (`isSettled`。閉じた / マージから 1 時間) / self-archive の直前 / 他セッションの archive 拒否時の停止要求 (`[pr-bridge-watch:stop]`)
+  要るあいだの model の `TaskStop` は mod が断る。見張りは `ref` と `pr` の両方で張る (マージ後の main とタグは PR 番号でしか拾えない。`pr` を知らない古い bridge は 400 を返すので、**bridge を先に入れ替える**)
   **desktop (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`) でも張る** — app が知らせるのは Auto-fix オンの PR の失敗だけで、
   CI の成功・merge は届かない (#51 の「app が監視するから張らない」は誤り)。**auto mode では hook から張れない**
   (hook 発の Monitor に分類器が判定を返さない) → desktop なら引数つきで「自分で張れ」を返す (model の張った ws Monitor は通る)、

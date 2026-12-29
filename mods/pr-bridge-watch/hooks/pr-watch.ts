@@ -24,13 +24,14 @@ export function headOfCommand(command: string): string | null {
 }
 
 /**
- * bridge の /watch URL。`ws://127.0.0.1:8799` → `ws://127.0.0.1:8799/watch?repo=…&ref=…&quiet=1`。
+ * bridge の /watch URL。`ws://127.0.0.1:8799` → `ws://127.0.0.1:8799/watch?repo=…&ref=…&pr=…&quiet=1`。
+ * ref と pr はどちらかに合えば届く: PR の branch の CI に続けて、マージ後の main とタグ (配信) の run も同じ見張りで受ける。
  * ref の 40 文字切りは bridge 側がやる (watch.rs) のでここでは切らない。
  * quiet=1 で途中経過 (queued ⇄ running) を会話に流さず、失敗と「全部終わった」だけを受ける
  */
-export function watchUrlOf(bridge: string, repo: string, ref: string): string {
+export function watchUrlOf(bridge: string, repo: string, ref: string, pr: number): string {
   const base = bridge.replace(/\/+$/, '')
-  return `${base}/watch?repo=${encodeURIComponent(repo)}&ref=${encodeURIComponent(ref)}&quiet=1`
+  return `${base}/watch?repo=${encodeURIComponent(repo)}&ref=${encodeURIComponent(ref)}&pr=${pr}&quiet=1`
 }
 
 /**
@@ -119,6 +120,26 @@ export function isDesktopEntrypoint(entrypoint: string | undefined): boolean {
  */
 export function isAutoModeNoVerdict(text: string): boolean {
   return /auto mode classifier/i.test(text) && /gave no verdict/i.test(text)
+}
+
+/** マージの後、タグと配信の run を待つあいだ */
+export const DELIVERY_MS = 60 * 60_000
+
+/**
+ * `gh pr view --json state,mergedAt` の出力から、見張りがもう要らないかを決める。開いている PR と、マージから
+ * {@link DELIVERY_MS} 以内 (タグ・配信がまだ動く) は要る。マージせず閉じた・時間が過ぎたら要らない。読めなければ null
+ */
+export function isSettled(json: string, nowMs: number): boolean | null {
+  try {
+    const pr = JSON.parse(json) as { state?: unknown; mergedAt?: unknown }
+    if (pr.state === 'OPEN') return false
+    if (pr.state === 'CLOSED') return true
+    if (pr.state !== 'MERGED' || typeof pr.mergedAt !== 'string') return null
+    const merged = Date.parse(pr.mergedAt)
+    return Number.isNaN(merged) ? null : nowMs - merged > DELIVERY_MS
+  } catch {
+    return null
+  }
 }
 
 export const ARCHIVE_TOOL ='mcp__ccd_session_mgmt__archive_session'
