@@ -210,7 +210,9 @@ bridge 自体の出力 (全 repo の変化・接続ログ) は `journalctl --use
   ```
   Monitor({ ws: { url: "ws://127.0.0.1:8799/watch?repo=ippoan/rust-alc-api&workflow=CI&run=1619" }, ... })
   ```
-  条件は `repo` / `ref` / `run` / `workflow` (部分一致・大小無視) / `by`。同じ key を重ねると OR、違う key は AND。
+  条件は `repo` / `ref` / `pr` / `run` / `workflow` (部分一致・大小無視) / `by`。同じ key を重ねると OR、違う key は AND。
+  `ref` と `pr` の間だけは OR (`ref=<branch>&pr=<番号>` で、PR の CI・マージ後の main・タグの配信を 1 本で受ける)。
+  `pr` と `repo` を付けた見張りには、番号の付かない `Tag Release` の失敗も届く。
   例外: workflow 名に `retest` を含む run (`Release Wave Retest`) の失敗は条件に関係なく全 /watch に
   `retest 失敗 (全 watch へ): …` の 1 行で届く (backend の更新で front 側 repo の retest が走るため)。
   条件なしは 400 (全量が流れるのを防ぐ。本当に全部見るなら `all=1`)
@@ -284,11 +286,15 @@ Bash の `tool.call` を包み、`gh pr create` / `pr-push.sh` が成功して P
 
 1. `gh pr view <url> --json headRefName` で branch を取る (失敗したら command の `--head`)
 2. bridge の `GET /` で生死を見る
-3. `$.tool.call({ tool: 'Monitor', ws: { url: 'ws://127.0.0.1:8799/watch?repo=…&ref=<branch>&quiet=1' }, persistent: true })`
+3. `$.tool.call({ tool: 'Monitor', ws: { url: 'ws://127.0.0.1:8799/watch?repo=…&ref=<branch>&pr=<番号>&quiet=1' }, persistent: true })`
 4. 結果に context を 1 行足す (「繋いだ (task …)。gh run list で polling しない」)
 
 bridge が落ちている / Monitor が拒否されたときは張らずに、自分で張る `Monitor(...)` の引数を context に書く
-(見張りが黙って欠けるより model に拾わせる)。同じセッションで同じ branch は二度張らない。
+(見張りが黙って欠けるより model に拾わせる)。同じセッションで同じ PR は二度張らない。
+
+**見張りはマージで終わらず、タグの配信まで続く。要るあいだは model の `TaskStop` を断る** (`isSettled`: PR が開いている /
+マージから 1 時間以内)。見張りを止めて自前の `sleep` の待ちに替え、CI の完了・マージ・タグに気付かないことが繰り返されたため。
+gh が読めないときは断らない。
 
 **Claude desktop (Code タブ) でも張る。** desktop の app が起こしてくれるのは Auto-fix をオンにした PR の失敗
 (と conflict・レビューコメント) だけで、CI が通った・merge された、は届かない (Auto-fix は既定でオフ)。
@@ -302,19 +308,17 @@ desktop の Monitor には `persistent` が無く `timeout_ms` は 30 分まで 
   model が自分で張った ws の Monitor は通る (2026-10-17 実測)
 - それ以外: 「CI は PR の監視か `gh pr checks` で確認する」と 1 行の事実だけ返す
 
-**Monitor は archive の前に止める。** `ref` の /watch は bridge が閉じないが、`archive_session` は生きた
+**Monitor は archive の前に止める。** この /watch は bridge が閉じないが、`archive_session` は生きた
 background task を持つセッションを畳まない (`still has live work`)。放っておくと見張りが archive を塞ぐので:
 
-- **Actions の通知 (task-notification) が来るたびに全部の見張りを突合**し、local の branch
-  (`git --git-dir=<共通 dir> show-ref refs/heads/<ref>`) が消えていたら `TaskStop`。
-  PR は親セッションが作るので、子の archive → worktree-janitor で branch が消える → 親に次の通知が来た時点で止まる。
-  gh の polling や timer は持たない
+- **Actions の通知 (task-notification) が来るたびに全部の見張りの PR を `gh pr view` で見て**、要らなくなっていたら `TaskStop`。
+  local の branch が消えたかでは決めない (マージ直後の掃除で消え、タグと配信が届かなくなる)。定期的な読みや timer は持たない
 - `archive_session { session_id: "self" }` の `tool.call` を包み、先に全部の Monitor を止めてから通す
 - **他のセッションの archive が live work で断られたら**、相手へ `[pr-bridge-watch:stop]` 入りの `send_message` を送って
   3 秒後に 1 回やり直す。受けた側の mod は `session.receive` (届かなければ `prompt.submit`) で要求を飲み込み
   (turn を起こさない)、全部止める。子が自分で PR を作ったときの経路。pinned 等の拒否ではやり直さない
 
-task ID (Monitor の結果) が取れないとき・PR の branch が local に無いときは自動では止まらないので、context にそう書く。
+task ID (Monitor の結果) が取れないときは自動では止まらないので、context にそう書く。
 
 **右側パネル** (`hooks/pane.tsx`): PR を作ると、その repo の run を Code タブの右側パネル (`$.ui.open` の Pane) に
 5 秒ごとに出す (PR を作った時刻の 1 分前以降の run だけ)。`/actions-pane owner/repo` で repo を足して開く (引数なしはセッションの cwd の `git remote get-url origin` から repo を引いて足す)。

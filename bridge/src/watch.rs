@@ -49,11 +49,19 @@ pub fn is_broadcast(e: &Value, status: &str) -> bool {
     field(e, "workflow").to_lowercase().contains("retest") && is_bad(status)
 }
 
-/// 同じ key を重ねると OR、違う key は AND
+/// PR の配信のタグを切る workflow の失敗。この run には PR 番号が付かない (`workflow_run` で走り、題も固定) ので、
+/// `pr` の見張りには repo だけ見て届ける。落ちるとタグも配信の run も現れず、黙って止まる
+fn is_tag_release_failure(e: &Value, status: &str) -> bool {
+    field(e, "workflow").to_lowercase().contains("tag release") && is_bad(status)
+}
+
+/// 同じ key を重ねると OR、違う key は AND。`pr` と `ref` の間だけは OR
+/// (branch の run は PR 番号が後から付くことがあり、マージ後の main とタグの run は branch が違う)
 #[derive(Debug, Default)]
 pub struct Filter {
     repo: Vec<String>,
     git_ref: Vec<String>,
+    pr: Vec<String>,
     run: Vec<String>,
     workflow: Vec<String>,
     by: Vec<String>,
@@ -69,6 +77,7 @@ impl Filter {
             let list = match k.as_str() {
                 "repo" => &mut f.repo,
                 "ref" => &mut f.git_ref,
+                "pr" => &mut f.pr,
                 "run" => &mut f.run,
                 "workflow" => &mut f.workflow,
                 "by" => &mut f.by,
@@ -80,16 +89,16 @@ impl Filter {
                     f.quiet = true;
                     continue;
                 }
-                _ => return Err(format!("知らない条件: {k} (repo / ref / run / workflow / by / all / quiet)")),
+                _ => return Err(format!("知らない条件: {k} (repo / ref / pr / run / workflow / by / all / quiet)")),
             };
             if !v.is_empty() {
                 list.push(v.clone());
             }
         }
-        let none = [&f.repo, &f.git_ref, &f.run, &f.workflow, &f.by].iter().all(|l| l.is_empty());
+        let none = [&f.repo, &f.git_ref, &f.pr, &f.run, &f.workflow, &f.by].iter().all(|l| l.is_empty());
         if none && !f.all {
             // 全量が流れるとセッションの通知が埋まる。明示したときだけ許す
-            return Err("条件が無い。repo / ref / run / workflow / by のどれかを付ける (全部見るなら all=1)".into());
+            return Err("条件が無い。repo / ref / pr / run / workflow / by のどれかを付ける (全部見るなら all=1)".into());
         }
         Ok(f)
     }
@@ -98,9 +107,11 @@ impl Filter {
         let exact = |list: &[String], v: String| list.is_empty() || list.contains(&v);
         let git_ref = field(r, "ref");
         let workflow = field(r, "workflow").to_lowercase();
+        // 拡張が ref を 40 文字で切るので、こちらも先頭 40 文字で比べる
+        let ref_hit = self.git_ref.iter().any(|x| x.chars().take(40).collect::<String>() == git_ref);
+        let pr_hit = self.pr.contains(&field(r, "pr"));
         exact(&self.repo, field(r, "repo"))
-            // 拡張が ref を 40 文字で切るので、こちらも先頭 40 文字で比べる
-            && (self.git_ref.is_empty() || self.git_ref.iter().any(|x| x.chars().take(40).collect::<String>() == git_ref))
+            && ((self.git_ref.is_empty() && self.pr.is_empty()) || ref_hit || pr_hit)
             && exact(&self.run, field(r, "run"))
             && (self.workflow.is_empty() || self.workflow.iter().any(|x| workflow.contains(&x.to_lowercase())))
             && exact(&self.by, field(r, "by"))
@@ -132,6 +143,12 @@ impl Watch {
                         self.emit(e, &field(e, "from"), &label, &mut out);
                     } else if is_broadcast(e, &label) && self.broadcast.insert(format!("{}#{label}", run_key(e))) {
                         out.push(format!("retest 失敗 (全 watch へ): {}", fmt_line(e, &field(e, "from"), &label)));
+                    } else if !self.filter.pr.is_empty()
+                        && self.filter.repo.contains(&field(e, "repo"))
+                        && is_tag_release_failure(e, &label)
+                        && self.broadcast.insert(format!("{}#{label}", run_key(e)))
+                    {
+                        out.push(format!("タグが切れていない (この PR のものとは限らない): {}", fmt_line(e, &field(e, "from"), &label)));
                     }
                 }
             }
@@ -166,7 +183,10 @@ impl Watch {
         if !self.filter.quiet || is_bad(status) {
             out.push(fmt_line(e, &from, status));
         } else if !is_active(status) {
-            self.finished.push(format!("{} {} #{}", field(e, "repo"), field(e, "workflow"), field(e, "run")));
+            // ref も出す: PR の CI・マージ後の main・タグ (配信) のどれが終わったかを見分ける
+            let git_ref = field(e, "ref");
+            let tag = if git_ref.is_empty() { String::new() } else { format!(" [{git_ref}]") };
+            self.finished.push(format!("{} {} #{}{tag}", field(e, "repo"), field(e, "workflow"), field(e, "run")));
         }
     }
 
@@ -274,11 +294,38 @@ mod tests {
         }
         assert!(w.on_message(&ev("1", "completed successfully")).is_empty());
         assert_eq!(w.on_message(&ev("2", "failed")), ["o/r CI #2: queued → failed [b]"]);
-        assert_eq!(w.on_message(&ev("3", "completed successfully")), ["実行中の run は無い。成功: o/r CI #1, o/r CI #3"]);
+        assert_eq!(w.on_message(&ev("3", "completed successfully")), ["実行中の run は無い。成功: o/r CI #1 [b], o/r CI #3 [b]"]);
         // 同じ知らせが重なっても、後から別の run が動いても、前の成功を出し直さない
         assert!(w.on_message(&ev("3", "completed successfully")).is_empty());
         assert!(w.on_message(&ev("4", "queued")).is_empty());
-        assert_eq!(w.on_message(&ev("4", "completed successfully")), ["実行中の run は無い。成功: o/r CI #4"]);
+        assert_eq!(w.on_message(&ev("4", "completed successfully")), ["実行中の run は無い。成功: o/r CI #4 [b]"]);
+    }
+
+    #[test]
+    fn pr_follows_branch_then_main_then_tag_and_reports_a_failed_tag_release() {
+        let ev = |workflow: &str, run: &str, label: &str, git_ref: &str, pr: &str| json!({ "type": "events", "events": [
+            { "repo": "o/r", "workflow": workflow, "run": run, "label": label, "ref": git_ref, "pr": pr },
+        ] });
+        let ok = "completed successfully";
+        let mut w = watch(&[("repo", "o/r"), ("ref", "feat"), ("pr", "7"), ("quiet", "1")]);
+        // branch の run は PR 番号がまだ無くても ref で拾う
+        assert!(w.on_message(&ev("CI", "1", "queued", "feat", "")).is_empty());
+        assert_eq!(w.on_message(&ev("CI", "1", ok, "feat", "7")), ["実行中の run は無い。成功: o/r CI #1 [feat]"]);
+        // マージ後の main と、タグの配信は PR 番号で拾う
+        assert!(w.on_message(&ev("CI", "2", "queued", "main", "7")).is_empty());
+        assert!(w.on_message(&ev("CI", "3", "queued", "v0.0.9", "7")).is_empty());
+        assert!(w.on_message(&ev("CI", "2", ok, "main", "7")).is_empty());
+        assert_eq!(w.on_message(&ev("CI", "3", ok, "v0.0.9", "7")), ["実行中の run は無い。成功: o/r CI #2 [main], o/r CI #3 [v0.0.9]"]);
+        // 別の PR・番号の無い run は拾わない
+        assert!(w.on_message(&ev("CI", "4", "failed", "main", "8")).is_empty());
+        assert!(w.on_message(&ev("CI", "5", "failed", "main", "")).is_empty());
+        // タグを切る workflow は番号が付かないので、失敗だけ 1 回届ける
+        assert!(w.on_message(&ev("Tag Release", "6", ok, "main", "")).is_empty());
+        let failed = ev("Tag Release", "7", "failed", "main", "");
+        assert_eq!(w.on_message(&failed), ["タグが切れていない (この PR のものとは限らない): o/r Tag Release #7: failed [main]"]);
+        assert!(w.on_message(&failed).is_empty());
+        // pr の無い見張りには届けない
+        assert!(watch(&[("repo", "o/r"), ("ref", "feat")]).on_message(&failed).is_empty());
     }
 
     #[test]
