@@ -55,6 +55,11 @@ fn is_tag_release_failure(e: &Value, status: &str) -> bool {
     field(e, "workflow").to_lowercase().contains("tag release") && is_bad(status)
 }
 
+/// 配信のタグ (`v0.0.1088`) か。branch 名と取り違えないよう、`v` の後は数字と `.` だけ
+fn is_release_tag(git_ref: &str) -> bool {
+    git_ref.strip_prefix('v').is_some_and(|v| v.contains('.') && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
 /// 同じ key を重ねると OR、違う key は AND。`pr` と `ref` の間だけは OR
 /// (branch の run は PR 番号が後から付くことがあり、マージ後の main とタグの run は branch が違う)
 #[derive(Debug, Default)]
@@ -124,13 +129,29 @@ pub struct Watch {
     seen: HashMap<String, (String, String)>,
     /// 条件外で流した retest 失敗 (run_key + 状態)。`seen` に混ぜると `done()` の判定が狂う
     broadcast: HashSet<String>,
+    /// `pr` の見張りが見た配信のタグ。flip (Release Wave) の run は PR 番号も ref も持たず、題にタグだけが入るので、これで拾う
+    tags: HashSet<String>,
     /// quiet のとき、まだ知らせていない成功 (`<workflow> #<run>`)
     finished: Vec<String>,
 }
 
 impl Watch {
     pub fn new(filter: Filter) -> Self {
-        Self { filter, seen: HashMap::new(), broadcast: HashSet::new(), finished: Vec::new() }
+        Self { filter, seen: HashMap::new(), broadcast: HashSet::new(), tags: HashSet::new(), finished: Vec::new() }
+    }
+
+    fn matches(&mut self, r: &Value) -> bool {
+        if self.filter.matches(r) {
+            let git_ref = field(r, "ref");
+            if self.filter.pr.contains(&field(r, "pr")) && is_release_tag(&git_ref) {
+                self.tags.insert(git_ref);
+            }
+            return true;
+        }
+        // 別の repo にも同じ番号のタグがあるので、repo を絞った見張りだけ
+        self.filter.repo.contains(&field(r, "repo"))
+            && field(r, "workflow").to_lowercase().contains("release wave")
+            && field(r, "title").split_whitespace().any(|word| self.tags.contains(word))
     }
 
     pub fn on_message(&mut self, msg: &Value) -> Vec<String> {
@@ -139,7 +160,7 @@ impl Watch {
             Some("events") => {
                 for e in msg["events"].as_array().into_iter().flatten() {
                     let label = field(e, "label");
-                    if self.filter.matches(e) {
+                    if self.matches(e) {
                         self.emit(e, &field(e, "from"), &label, &mut out);
                     } else if is_broadcast(e, &label) && self.broadcast.insert(format!("{}#{label}", run_key(e))) {
                         out.push(format!("retest 失敗 (全 watch へ): {}", fmt_line(e, &field(e, "from"), &label)));
@@ -156,7 +177,7 @@ impl Watch {
                 // 終わった過去の run は出さない。run 指定か、前に出した run (切断中に終わった) だけは出す
                 for r in msg["runs"].as_array().into_iter().flatten() {
                     let status = field(r, "status");
-                    if self.filter.matches(r)
+                    if self.matches(r)
                         && (is_active(&status) || !self.filter.run.is_empty() || self.seen.contains_key(&run_key(r)))
                     {
                         self.emit(r, "", &status, &mut out);
@@ -185,7 +206,13 @@ impl Watch {
         } else if !is_active(status) {
             // ref も出す: PR の CI・マージ後の main・タグ (配信) のどれが終わったかを見分ける
             let git_ref = field(e, "ref");
-            let tag = if git_ref.is_empty() { String::new() } else { format!(" [{git_ref}]") };
+            // ref の無い flip は題 (`release-wave-flip v0.0.1088`) を出す
+            let title = field(e, "title");
+            let tag = match (git_ref.is_empty(), title.is_empty()) {
+                (false, _) => format!(" [{git_ref}]"),
+                (true, false) => format!(" ({})", title.chars().take(80).collect::<String>()),
+                (true, true) => String::new(),
+            };
             self.finished.push(format!("{} {} #{}{tag}", field(e, "repo"), field(e, "workflow"), field(e, "run")));
         }
     }
@@ -326,6 +353,25 @@ mod tests {
         assert!(w.on_message(&failed).is_empty());
         // pr の無い見張りには届けない
         assert!(watch(&[("repo", "o/r"), ("ref", "feat")]).on_message(&failed).is_empty());
+    }
+
+    #[test]
+    fn pr_watch_remembers_its_tag_and_follows_the_flip() {
+        let ev = |workflow: &str, run: &str, label: &str, git_ref: &str, pr: &str, title: &str| json!({ "type": "events", "events": [
+            { "repo": "o/r", "workflow": workflow, "run": run, "label": label, "ref": git_ref, "pr": pr, "title": title },
+        ] });
+        let ok = "completed successfully";
+        let mut w = watch(&[("repo", "o/r"), ("ref", "feat"), ("pr", "7"), ("quiet", "1")]);
+        // タグを見る前の flip は拾わない
+        assert!(w.on_message(&ev("Release Wave", "1", "failed", "", "", "flip v0.0.9")).is_empty());
+        assert_eq!(w.on_message(&ev("CI", "2", ok, "v0.0.9", "7", "t (#7)")), ["実行中の run は無い。成功: o/r CI #2 [v0.0.9]"]);
+        assert!(w.on_message(&ev("Release Wave", "3", "queued", "", "", "flip v0.0.9")).is_empty());
+        assert_eq!(w.on_message(&ev("Release Wave", "3", ok, "", "", "flip v0.0.9")), ["実行中の run は無い。成功: o/r Release Wave #3 (flip v0.0.9)"]);
+        assert_eq!(w.on_message(&ev("Release Wave", "4", "failed", "", "", "flip v0.0.9")), ["o/r Release Wave #4: failed — flip v0.0.9"]);
+        // 別のタグの flip (前方一致を含む) と、題にタグの無い run は拾わない
+        assert!(w.on_message(&ev("Release Wave", "5", "failed", "", "", "flip v0.0.90")).is_empty());
+        assert!(w.on_message(&ev("Release Wave", "6", "failed", "", "", "release-wave-flip")).is_empty());
+        assert!(!is_release_tag("main") && !is_release_tag("v2") && !is_release_tag("v1.x"));
     }
 
     #[test]

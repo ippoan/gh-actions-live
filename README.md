@@ -213,6 +213,8 @@ bridge 自体の出力 (全 repo の変化・接続ログ) は `journalctl --use
   条件は `repo` / `ref` / `pr` / `run` / `workflow` (部分一致・大小無視) / `by`。同じ key を重ねると OR、違う key は AND。
   `ref` と `pr` の間だけは OR (`ref=<branch>&pr=<番号>` で、PR の CI・マージ後の main・タグの配信を 1 本で受ける)。
   `pr` と `repo` を付けた見張りには、番号の付かない `Tag Release` の失敗も届く。
+  この見張りは配信の run でタグ (`v0.0.1088`) を覚え、題にそのタグが入った `Release Wave` の run (flip) も届ける
+  (caller の `release-wave.yml` に `run-name` が要る。無い repo では flip は届かない)。
   例外: workflow 名に `retest` を含む run (`Release Wave Retest`) の失敗は条件に関係なく全 /watch に
   `retest 失敗 (全 watch へ): …` の 1 行で届く (backend の更新で front 側 repo の retest が走るため)。
   条件なしは 400 (全量が流れるのを防ぐ。本当に全部見るなら `all=1`)
